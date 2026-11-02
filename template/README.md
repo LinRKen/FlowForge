@@ -1,0 +1,45 @@
+模板分为三层：prompt 描述任务和执行边界，command 描述 Bash 命令结构，message 描述提交说明格式。
+
+引用关系：
+
+```text
+prompt/commit_feat.md
+    -> {{command/commit_feat}}
+        -> {{message/feat}}
+```
+
+引用统一以 template/ 为根目录，支持 prompt、command 和 message 三类及其子目录；省略后缀时自动补 .md。引用不能超出对应类别目录。双花括号保留给模板引用，<scope> 等待填写项保持原样。
+
+在 FlowForge 根目录运行：
+
+```bash
+python3 template/scripts/render_template.py commit_feat
+python3 template/scripts/render_template.py commit_fix
+python3 template/scripts/render_template.py commit_test
+python3 template/scripts/render_template.py commit_merge
+```
+
+模板名默认在 template/prompt/ 下查找，也接受带 .md 的名称。相对文件路径以调用时的工作目录为准，绝对路径可从任意目录使用：
+
+```bash
+python3 template/scripts/render_template.py ./template/prompt/commit_feat.md
+python3 template/scripts/render_template.py /home/lrk/FlowForge/template/prompt/commit_feat.md
+```
+
+原有 command 入口仍可使用，只输出拼接后的命令模板：
+
+```bash
+python3 template/scripts/render_command.py commit_feat
+```
+
+脚本逐层展开引用，在全部成功后将结果输出到标准输出；文件缺失、无效引用、引用越界或循环引用会报告到标准错误并返回非零状态，不输出部分结果。
+
+脚本只处理文本，不运行模板中的 Bash 命令。当前四个 prompt 用于生成命令供检查，由收到 prompt 的 Codex 根据上下文及只读检查填写内容，暂不执行提交。
+
+feat、fix 和 test 的命令结构为分支检查、git add、git commit，通过 && 连接。文件路径列表由 Codex 按本次提交范围填写，每个路径分别进行 Bash 引号处理，路径以命令执行目录为准。已有暂存内容也会进入提交，需要一并检查；无须新增暂存内容时，生成的命令应省略 git add 步骤。
+
+test 自身修改的验证内容和主动暂存的文件应位于 smoke/ 内；从代码分支合法合并引入的生产代码变化需单独区分。
+
+commit_merge 适用于已发起合并、等待提交的状态；命令检查目标分支为 test/* 或 main。
+
+merge 命令默认提交已经暂存的合并结果；需要补充暂存已确认的冲突解决结果等内容时，由对应 prompt 要求在分支检查与提交之间加入指定文件路径的 git add 命令。
