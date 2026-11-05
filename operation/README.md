@@ -1,6 +1,6 @@
 # operation
 
-`operation/` 保存 FlowForge 的底层可执行操作，包括 prompt 投递、notify 接收、回复提取和每日历史记录。以下 Python 模块命令在 FlowForge 根目录执行；脚本也可通过绝对路径从其他目录调用。
+`operation/` 保留 notify 接收、回复提取、每日历史记录，以及兼容旧用法的 prompt 命令。prompt 投递实现现位于 `src/flowforge/scripts/prompt.py`。以下 Python 模块命令在 FlowForge 根目录执行；脚本也可通过绝对路径从其他目录调用。
 
 `prompt.py` 使用：
 
