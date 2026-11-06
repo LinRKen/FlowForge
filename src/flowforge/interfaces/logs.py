@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from flowforge.defaults import DEFAULT_LOG_DIR, LOG_TIMEZONE
+from flowforge.config import ConfigError, load_config
 from flowforge.listener.log import validate_thread_id
 
 
@@ -156,7 +157,7 @@ def _log_files(thread_id: str, log_dir: Path, day: date | None) -> list[Path]:
 def iter_records(
     thread_id: str,
     *,
-    log_dir: Path = DEFAULT_LOG_DIR,
+    log_dir: Path | None = None,
     day: date | None = None,
     direction: str | None = None,
     method: str | None = None,
@@ -165,7 +166,8 @@ def iter_records(
     """Iterate matching records in chronological file order, without pairing turns."""
     if direction is not None and direction not in {"client", "server", "server_invalid"}:
         raise ValueError("direction must be client, server, or server_invalid")
-    for path in _log_files(thread_id, log_dir, day):
+    root = log_dir if log_dir is not None else load_config().protocol_log_dir
+    for path in _log_files(thread_id, root, day):
         if not path.exists():
             continue
         for record in _read_file(path):
@@ -176,12 +178,13 @@ def iter_records(
 def follow_records(
     thread_id: str,
     *,
-    log_dir: Path = DEFAULT_LOG_DIR,
+    log_dir: Path | None = None,
     direction: str | None = None,
     method: str | None = None,
     turn_id: str | None = None,
     from_beginning: bool = False,
     poll_interval: float = 0.2,
+    timezone: ZoneInfo | None = None,
 ) -> Iterator[ProtocolRecord]:
     """Yield new records as the current and future daily logs are appended.
 
@@ -195,8 +198,10 @@ def follow_records(
     if poll_interval <= 0:
         raise ValueError("poll_interval must be greater than zero")
 
-    root = Path(log_dir).expanduser()
-    current_day = datetime.now(LOG_TIMEZONE).date()
+    config = load_config() if log_dir is None or timezone is None else None
+    root = Path(log_dir if log_dir is not None else config.protocol_log_dir).expanduser()
+    local_timezone = timezone if timezone is not None else config.timezone
+    current_day = datetime.now(local_timezone).date()
     current_path = root / current_day.isoformat() / f"{thread_id}.jsonl"
     offset = 0
     if not from_beginning and current_path.exists():
@@ -210,7 +215,7 @@ def follow_records(
     line_number = 0
 
     while True:
-        today = datetime.now(LOG_TIMEZONE).date()
+        today = datetime.now(local_timezone).date()
         if today != current_day:
             current_day = today
             current_path = root / current_day.isoformat() / f"{thread_id}.jsonl"
@@ -249,7 +254,8 @@ def create_parser() -> argparse.ArgumentParser:
         description="Read or follow raw app-server protocol records for one Codex thread."
     )
     parser.add_argument("--thread", required=True, help="Codex thread ID")
-    parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR, help="Protocol log root")
+    parser.add_argument("--config", type=Path, help="Path to FlowForge YAML config")
+    parser.add_argument("--log-dir", type=Path, help="Protocol log root (overrides config)")
     parser.add_argument("--day", type=date.fromisoformat, help="Read only this YYYY-MM-DD log")
     parser.add_argument("--direction", choices=("client", "server", "server_invalid"))
     parser.add_argument("--method", help="Filter by JSON-RPC method")
@@ -271,20 +277,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.follow and args.day is not None:
         parser.error("--day cannot be combined with --follow; follow always rolls over by day")
     try:
+        config = load_config(args.config)
         validate_thread_id(args.thread)
+        log_dir = args.log_dir if args.log_dir is not None else config.protocol_log_dir
         records = (
             follow_records(
                 args.thread,
-                log_dir=args.log_dir,
+                log_dir=log_dir,
                 direction=args.direction,
                 method=args.method,
                 turn_id=args.turn_id,
                 from_beginning=args.from_beginning,
+                timezone=config.timezone,
             )
             if args.follow
             else iter_records(
                 args.thread,
-                log_dir=args.log_dir,
+                log_dir=log_dir,
                 day=args.day,
                 direction=args.direction,
                 method=args.method,
@@ -293,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         for record in records:
             print(json.dumps(record.as_dict(), ensure_ascii=False, separators=(",", ":")), flush=True)
-    except (InterfaceError, OSError, ValueError) as exc:
+    except (ConfigError, InterfaceError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

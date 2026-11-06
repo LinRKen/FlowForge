@@ -1,6 +1,6 @@
 # Interfaces
 
-The interface layer reads the raw JSONL files written by the app-server listener and exposes them to later scripts. It does not send prompts or subscribe to app-server. A log contains the protocol messages the listener observed; it is not a retroactive export of the complete Codex thread, and gaps around listener startup or disconnection remain gaps.
+The interface layer reads the raw JSONL files written by the app-server listener and exposes them to later scripts. It does not send prompts or subscribe to app-server. A log contains the protocol messages the listener observed; it is not a retroactive export of the complete Codex thread, and gaps around listener startup or disconnection remain gaps. The default protocol-log directory and follow-mode timezone come from config.yaml when present. CLI --log-dir overrides the configured directory, and --config selects another configuration file.
 
 ## Raw protocol records
 

@@ -11,7 +11,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from flowforge.defaults import DEFAULT_LOG_DIR
+from flowforge.config import ConfigError, load_config
 from flowforge.interfaces.logs import InterfaceError, ProtocolRecord, follow_records, iter_records
 from flowforge.listener.log import validate_thread_id
 
@@ -155,7 +155,8 @@ def create_parser() -> argparse.ArgumentParser:
         description="Read input/output views grouped by app-server thread and turn IDs."
     )
     parser.add_argument("--thread", required=True, help="Codex thread ID")
-    parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR, help="Protocol log root")
+    parser.add_argument("--config", type=Path, help="Path to FlowForge YAML config")
+    parser.add_argument("--log-dir", type=Path, help="Protocol log root (overrides config)")
     parser.add_argument("--day", type=date.fromisoformat, help="Read only this YYYY-MM-DD log")
     parser.add_argument("--follow", action="store_true", help="Wait for completed turns")
     parser.add_argument(
@@ -174,19 +175,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.follow and args.day is not None:
         parser.error("--day cannot be combined with --follow")
     try:
+        config = load_config(args.config)
         validate_thread_id(args.thread)
+        log_dir = args.log_dir if args.log_dir is not None else config.protocol_log_dir
         records = (
             follow_records(
                 args.thread,
-                log_dir=args.log_dir,
+                log_dir=log_dir,
                 from_beginning=args.from_beginning,
+                timezone=config.timezone,
             )
             if args.follow
-            else iter_records(args.thread, log_dir=args.log_dir, day=args.day)
+            else iter_records(args.thread, log_dir=log_dir, day=args.day)
         )
         for turn in iter_turns(records):
             print(json.dumps(turn.as_dict(), ensure_ascii=False, separators=(",", ":")), flush=True)
-    except (InterfaceError, OSError, ValueError) as exc:
+    except (ConfigError, InterfaceError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

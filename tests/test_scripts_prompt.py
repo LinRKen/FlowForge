@@ -14,6 +14,48 @@ THREAD_ID = "00000000-0000-4000-8000-000000000001"
 
 
 class PromptScriptIntegrationTests(unittest.TestCase):
+    def test_yaml_defaults_and_cli_overrides(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="flowforge-config-") as temporary:
+            work = Path(temporary)
+            configured_codex = work / "configured-codex"
+            override_codex = work / "override-codex"
+            configured_history = work / "configured-history"
+            override_history = work / "override-history"
+            for script, label in ((configured_codex, "configured"), (override_codex, "override")):
+                script.write_text(
+                    "#!/usr/bin/env python3\n"
+                    f"print('{label}')\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+            config = work / "config.yaml"
+            config.write_text(
+                f"""codex:
+  executable: '{configured_codex}'
+paths:
+  conversation_history: '{configured_history}'
+""",
+                encoding="utf-8",
+            )
+            environment = os.environ.copy()
+            environment["PYTHONPATH"] = str(ROOT / "src")
+            base = [
+                sys.executable, "-m", "flowforge.scripts.prompt",
+                "--thread", THREAD_ID, "--message", "config test",
+                "--config", str(config),
+            ]
+            configured = subprocess.run(base, cwd=work, env=environment, text=True, capture_output=True)
+            self.assertEqual(configured.returncode, 0, configured.stderr)
+            self.assertEqual(configured.stdout, "configured\n")
+            self.assertTrue(list(configured_history.rglob("*.jsonl")))
+            overridden = subprocess.run(
+                base + ["--codex", str(override_codex), "--history-dir", str(override_history)],
+                cwd=work, env=environment, text=True, capture_output=True,
+            )
+            self.assertEqual(overridden.returncode, 0, overridden.stderr)
+            self.assertEqual(overridden.stdout, "override\n")
+            self.assertTrue(list(override_history.rglob("*.jsonl")))
+
     def test_new_module_entry_point_uses_existing_prompt_delivery(self) -> None:
         with tempfile.TemporaryDirectory(prefix="flowforge-script-") as temporary:
             work = Path(temporary)

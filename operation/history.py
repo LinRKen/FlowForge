@@ -20,8 +20,8 @@ class HistoryError(OSError):
     """A history record could not be appended safely."""
 
 
-def current_time() -> datetime:
-    return datetime.now(HISTORY_TIMEZONE)
+def current_time(local_timezone: ZoneInfo = HISTORY_TIMEZONE) -> datetime:
+    return datetime.now(local_timezone)
 
 
 def validate_thread_id(thread_id: str) -> None:
@@ -36,16 +36,17 @@ def append_record(
     history_dir: Path = DEFAULT_HISTORY_DIR,
     *,
     recorded_at: datetime | None = None,
+    local_timezone: ZoneInfo = HISTORY_TIMEZONE,
 ) -> Path:
     """Append a complete line while holding a lock shared by all writers."""
     if thread_id is not None:
         validate_thread_id(thread_id)
     if "recorded_at" in entry or "thread_id" in entry:
         raise ValueError("历史内容不能覆盖 recorded_at 或 thread_id。")
-    timestamp = recorded_at if recorded_at is not None else current_time()
+    timestamp = recorded_at if recorded_at is not None else current_time(local_timezone)
     if timestamp.utcoffset() is None:
         raise ValueError("历史时间必须包含时区。")
-    timestamp = timestamp.astimezone(HISTORY_TIMEZONE)
+    timestamp = timestamp.astimezone(local_timezone)
     record = {
         "recorded_at": timestamp.isoformat(timespec="microseconds"),
         "thread_id": thread_id,

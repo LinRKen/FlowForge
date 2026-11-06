@@ -9,8 +9,9 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from flowforge.defaults import DEFAULT_LOG_DIR, LOG_TIMEZONE
+from flowforge.config import load_config
 
 
 _THREAD_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -26,15 +27,23 @@ def validate_thread_id(thread_id: str) -> str:
 class ProtocolLog:
     """Persist each JSON-RPC message as one timestamped JSONL record."""
 
-    def __init__(self, thread_id: str, log_dir: Path = DEFAULT_LOG_DIR) -> None:
+    def __init__(
+        self,
+        thread_id: str,
+        log_dir: Path | None = None,
+        *,
+        timezone: ZoneInfo | None = None,
+    ) -> None:
         self.thread_id = validate_thread_id(thread_id)
-        self.log_dir = Path(log_dir).expanduser()
+        config = load_config() if log_dir is None or timezone is None else None
+        self.log_dir = Path(log_dir if log_dir is not None else config.protocol_log_dir).expanduser()
+        self.timezone = timezone if timezone is not None else config.timezone
 
     def path_for(self, recorded_at: datetime | None = None) -> Path:
-        timestamp = recorded_at or datetime.now(LOG_TIMEZONE)
+        timestamp = recorded_at or datetime.now(self.timezone)
         if timestamp.utcoffset() is None:
             raise ValueError("record timestamp must include a timezone")
-        local_timestamp = timestamp.astimezone(LOG_TIMEZONE)
+        local_timestamp = timestamp.astimezone(self.timezone)
         return (
             self.log_dir
             / local_timestamp.date().isoformat()
@@ -50,10 +59,10 @@ class ProtocolLog:
     ) -> Path:
         if direction not in {"client", "server", "server_invalid"}:
             raise ValueError(f"unsupported protocol direction: {direction}")
-        timestamp = recorded_at or datetime.now(LOG_TIMEZONE)
+        timestamp = recorded_at or datetime.now(self.timezone)
         if timestamp.utcoffset() is None:
             raise ValueError("record timestamp must include a timezone")
-        timestamp = timestamp.astimezone(LOG_TIMEZONE)
+        timestamp = timestamp.astimezone(self.timezone)
         entry = {
             "recorded_at": timestamp.isoformat(timespec="milliseconds"),
             "direction": direction,

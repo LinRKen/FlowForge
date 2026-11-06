@@ -53,9 +53,12 @@ class ProtocolLogTests(unittest.TestCase):
 class ListenerCliTests(unittest.TestCase):
     def test_cli_uses_temporary_defaults(self) -> None:
         args = create_parser().parse_args(["--thread", "thread-123"])
-        self.assertEqual(args.socket, DEFAULT_APP_SERVER_SOCKET)
-        self.assertEqual(args.codex, DEFAULT_CODEX_EXECUTABLE)
-        self.assertEqual(args.log_dir, DEFAULT_LOG_DIR)
+        self.assertIsNone(args.socket)
+        self.assertIsNone(args.codex)
+        self.assertIsNone(args.log_dir)
+        self.assertEqual(DEFAULT_APP_SERVER_SOCKET.name, "app-server-control.sock")
+        self.assertEqual(DEFAULT_CODEX_EXECUTABLE, "codex")
+        self.assertEqual(DEFAULT_LOG_DIR.name, "logs")
 
 
 if __name__ == "__main__":

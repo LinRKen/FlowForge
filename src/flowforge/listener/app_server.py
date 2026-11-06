@@ -19,12 +19,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from flowforge.defaults import (
-    DEFAULT_APP_SERVER_SOCKET,
-    DEFAULT_CODEX_EXECUTABLE,
-    DEFAULT_LOG_DIR,
-    LOG_TIMEZONE,
-)
+from flowforge.config import ConfigError, load_config
 from flowforge.listener.log import ProtocolLog, validate_thread_id
 
 
@@ -286,22 +281,23 @@ def create_parser() -> argparse.ArgumentParser:
         description="Passively record app-server messages for an existing Codex thread."
     )
     parser.add_argument("--thread", required=True, help="Existing Codex thread UUID to listen to.")
+    parser.add_argument("--config", type=Path, help="Path to FlowForge YAML config")
     parser.add_argument(
         "--socket",
         type=Path,
-        default=DEFAULT_APP_SERVER_SOCKET,
-        help=f"Shared app-server daemon socket (default: {DEFAULT_APP_SERVER_SOCKET}).",
+        default=None,
+        help="Shared app-server daemon socket (overrides config).",
     )
     parser.add_argument(
         "--codex",
-        default=DEFAULT_CODEX_EXECUTABLE,
-        help=f"Codex executable (default: {DEFAULT_CODEX_EXECUTABLE} from PATH).",
+        default=None,
+        help="Codex executable (overrides config).",
     )
     parser.add_argument(
         "--log-dir",
         type=Path,
-        default=DEFAULT_LOG_DIR,
-        help=f"Root directory for protocol logs (default: {DEFAULT_LOG_DIR}).",
+        default=None,
+        help="Root directory for protocol logs (overrides config).",
     )
     return parser
 
@@ -309,11 +305,18 @@ def create_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = create_parser().parse_args(argv)
     try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    socket_path = (args.socket or config.app_server_socket).expanduser()
+    codex_executable = args.codex or config.codex_executable
+    log_dir = args.log_dir or config.protocol_log_dir
+    try:
         validate_thread_id(args.thread)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    socket_path = args.socket.expanduser()
     if not socket_path.is_absolute():
         print("Error: --socket must be an absolute path.", file=sys.stderr)
         return 2
@@ -322,8 +325,8 @@ def main(argv: list[str] | None = None) -> int:
         print("Start the daemon with: codex app-server daemon start", file=sys.stderr)
         return 2
 
-    protocol_log = ProtocolLog(args.thread, args.log_dir)
-    started_at = datetime.now(LOG_TIMEZONE)
+    protocol_log = ProtocolLog(args.thread, log_dir, timezone=config.timezone)
+    started_at = datetime.now(config.timezone)
     event_file = protocol_log.path_for(started_at)
     stderr_file = event_file.parent / (
         f"{args.thread}.{started_at:%H%M%S_%f}_{uuid4().hex[:8]}.stderr.log"
@@ -333,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
         stderr_file.parent.mkdir(parents=True, exist_ok=True)
         with stderr_file.open("xb") as server_stderr:
             process = subprocess.Popen(
-                [args.codex, "app-server", "proxy", "--sock", str(socket_path)],
+                [codex_executable, "app-server", "proxy", "--sock", str(socket_path)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=server_stderr,
@@ -390,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                         process.kill()
                         process.wait()
     except FileNotFoundError:
-        print(f"Error: Codex executable not found: {args.codex}", file=sys.stderr)
+        print(f"Error: Codex executable not found: {codex_executable}", file=sys.stderr)
         return 127
     except (OSError, ListenerError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

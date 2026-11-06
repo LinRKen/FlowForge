@@ -8,7 +8,7 @@ Start the shared daemon with codex app-server daemon start, then run from the re
 PYTHONPATH=src python3 -m flowforge.listener.app_server --thread '<thread-id>'
 ~~~
 
-The default socket is ~/.codex/app-server-control/app-server-control.sock. Override it with --socket; use --log-dir to change the log root. Protocol messages are appended to logs/YYYY-MM-DD/<thread-id>.jsonl using the Asia/Shanghai calendar date. Each line contains recorded_at, direction (client or server), and the raw JSON-RPC message. A separate per-run .stderr.log file captures diagnostics from the Codex proxy.
+The listener reads the app-server socket, Codex executable, protocol-log directory, and timezone from config.yaml when present; otherwise it uses built-in defaults. Command-line options override configuration, and --config selects another YAML file. Relative paths in YAML are rooted at the FlowForge repository. Protocol messages are appended to logs/YYYY-MM-DD/<thread-id>.jsonl using the configured timezone. Each line contains recorded_at, direction (client or server), and the raw JSON-RPC message. A separate per-run .stderr.log file captures diagnostics from the Codex proxy.
 
 Pressing Ctrl+C stops this listener, asks app-server to unsubscribe this client, and closes its proxy process. It does not stop the shared daemon or interrupt a turn in the TUI.
 

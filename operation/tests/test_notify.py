@@ -106,6 +106,27 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(len(self.records()), 1)
         self.assertEqual(list(self.directory.rglob("*.json")), [])
 
+    def test_callback_uses_configured_history_and_timezone(self) -> None:
+        configured_history = self.directory / "configured-history"
+        config = self.directory / "config.yaml"
+        config.write_text(
+            f"""paths:
+  conversation_history: '{configured_history}'
+timezone: UTC
+""",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "operation/notify.py"),
+             "--config", str(config), self.raw],
+            cwd=self.directory, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        paths = list(configured_history.rglob("*.jsonl"))
+        self.assertEqual(len(paths), 1)
+        record = json.loads(paths[0].read_text(encoding="utf-8"))
+        self.assertEqual(record["recorded_at"][-6:], "+00:00")
+
     def test_incomplete_callbacks_keep_full_notify_and_validation_error(self) -> None:
         for overrides in (
             {"last-assistant-message": None}, {"thread-id": "../escape"},

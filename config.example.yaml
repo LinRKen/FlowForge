@@ -1,0 +1,11 @@
+codex:
+  executable: codex
+
+app_server:
+  socket: "~/.codex/app-server-control/app-server-control.sock"
+
+paths:
+  protocol_logs: logs
+  conversation_history: runtime/history
+
+timezone: Asia/Shanghai

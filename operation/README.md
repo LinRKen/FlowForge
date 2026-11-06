@@ -79,7 +79,7 @@ runtime/
 
 历史只覆盖 FF 投递入口收到的输入和 notify 收到的回调，不等于完整 Codex 会话备份。重复回调仍分别记录。当前不做请求与回复关联、去重或 workflow 自动接续。
 
-`prompt.py` 和 `notify.py` 均支持 `--history-dir` 覆盖历史根目录；两端需要指向同一目录。默认路径根据脚本位置确定，与调用工作目录无关。运行时历史通过 Git 忽略。
+`prompt.py` 和 `notify.py` 都读取 FlowForge 根目录的 `config.yaml`；也可通过 `--config` 选择配置文件，或用 `--history-dir` 单独覆盖历史根目录。两端应使用相同配置，确保写入同一历史目录。未创建配置文件时，默认路径根据脚本位置确定，与调用工作目录无关。运行时历史通过 Git 忽略。
 
 ## 接收 notify
 
