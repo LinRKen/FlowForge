@@ -1,4 +1,17 @@
-模板分为三层：prompt 描述任务和执行边界，command 描述 Bash 命令结构，message 描述提交说明格式。
+提交模板分为三层：prompt 描述任务和执行边界，command 描述 Bash 命令结构，message 描述提交说明格式。
+
+## FF 计划模板
+
+从 [plan/example.json](plan/example.json) 复制一份 JSON，替换其中的填写说明，作为 FF 执行计划的起点。计划模板独立于下文的提交模板，不需要使用模板渲染脚本。模板中的字符串是填写说明，不是可以直接执行的计划值。
+
+- 顶层的 `units` 按数组顺序执行；`id` 是计划内唯一的整数，只用来标识单元。
+- 每个单元保留相同的八个键，按示例顺序书写。不适用的字段填 JSON 的 `null`。`caption` 是给人看的标题，`note` 是备注，默认填 `null`。
+- `scope` 记录提交说明首行的前缀，例如 `feat(schema)`；`source_branch` 和 `target_branch` 记录实际分支名。不涉及 Git 时，这三个字段可以填 `null`。
+- 直接给 Codex 发送文本时填 `prompt`，把 `script` 设为 `null`；由脚本处理时填 `script`，把 `prompt` 设为 `null`。`script` 是一条完整的 Bash 命令行，参数和引号都写在同一个 JSON 字符串中。其他字段不会自动加入 prompt 或作为命令参数。
+
+复制单元对象即可扩展计划。填写时，`id` 应改为不带引号的整数，不适用的值应改为不带引号的 `null`，其余内容保留为 JSON 字符串。目前这里只记录计划格式，FF 尚未实现计划执行。
+
+## 提交模板
 
 引用关系：
 
