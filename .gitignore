@@ -1,4 +1,6 @@
 logs/
+runtime/runs/
+runtime/history/
 config.yaml
 __pycache__/
 *.py[cod]

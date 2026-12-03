@@ -1,28 +1,18 @@
 #!/usr/bin/env python3
-"""Send one prompt to an existing Codex thread through ``codex queue``."""
+"""Send one prompt to an existing Antigravity CLI (agy) conversation."""
 
 from __future__ import annotations
 
 import argparse
-import subprocess
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from uuid import UUID, uuid4
-from zoneinfo import ZoneInfo
+from typing import Any
 
-# Prompt delivery and notify callbacks continue sharing the established local history format.
-_REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
-if str(_REPOSITORY_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPOSITORY_ROOT))
-
-from operation.history import (  # noqa: E402
-    DEFAULT_HISTORY_DIR,
-    HISTORY_TIMEZONE,
-    HistoryError,
-    append_record,
-)
-from flowforge.config import ConfigError, load_config  # noqa: E402
+from flowforge.agy.ids import validate_conversation_id
+from flowforge.agy.runner import run_prompt
+from flowforge.config import ALLOWED_AGY_MODES, ConfigError, load_config
 
 
 def read_prompt(message: str | None, file_path: Path | None) -> str:
@@ -45,135 +35,131 @@ def read_prompt(message: str | None, file_path: Path | None) -> str:
     return prompt
 
 
-def send_prompt(
-    thread_id: str,
-    prompt: str,
-    *,
-    codex_command: str = "codex",
-    history_dir: Path = DEFAULT_HISTORY_DIR,
-    local_timezone: ZoneInfo | None = None,
-) -> int:
-    """Send ``prompt`` to ``thread_id`` and return codex's exit status."""
-    if not thread_id.strip():
-        raise ValueError("thread-id 不能为空。")
-    try:
-        thread_id = str(UUID(thread_id))
-    except ValueError as exc:
-        raise ValueError("--thread 必须是 UUID 格式的真实 thread ID；不支持会话名称。") from exc
-    if not prompt.strip():
-        raise ValueError("prompt 不能为空。")
-
-    local_timezone = local_timezone or HISTORY_TIMEZONE
-    request_id = uuid4().hex
-    try:
-        append_record(thread_id, {
-            "type": "input", "request_id": request_id, "message": prompt,
-        }, history_dir, local_timezone=local_timezone)
-    except (OSError, ValueError) as exc:
-        raise HistoryError(f"尚未投递：保存输入历史失败：{exc}") from exc
-
-    command = (
-        codex_command,
-        "queue",
-        "--thread",
-        thread_id,
-        "--message",
-        prompt,
-    )
-    try:
-        completed = subprocess.run(command, check=False, capture_output=True)
-    except (OSError, KeyboardInterrupt) as exc:
-        try:
-            append_record(thread_id, {
-                "type": "delivery", "request_id": request_id,
-                "status": "interrupted" if isinstance(exc, KeyboardInterrupt) else "call_failed",
-                "returncode": None,
-                "error": f"{type(exc).__name__}: {exc}",
-            }, history_dir, local_timezone=local_timezone)
-        except (OSError, ValueError) as history_exc:
-            raise HistoryError(
-                f"queue 调用异常（{type(exc).__name__}: {exc}），且保存投递结果失败：{history_exc}；"
-                "请检查实际状态后再决定是否重试。"
-            ) from history_exc
-        raise
-
-    stdout = completed.stdout.decode("utf-8", errors="replace")
-    stderr = completed.stderr.decode("utf-8", errors="replace")
-    try:
-        append_record(thread_id, {
-            "type": "delivery", "request_id": request_id, "status": "exited",
-            "returncode": completed.returncode, "stdout": stdout, "stderr": stderr,
-        }, history_dir, local_timezone=local_timezone)
-    except (OSError, ValueError) as exc:
-        raise HistoryError(
-            f"queue 已退出（退出码 {completed.returncode}），但保存投递结果失败：{exc}；"
-            "请检查实际状态后再决定是否重试。"
-        ) from exc
-    finally:
-        sys.stdout.write(stdout)
-        sys.stderr.write(stderr)
-    return completed.returncode
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="向已有 Codex 会话投递一条 prompt，并记录输入和投递结果。"
+        description="向已有 Antigravity CLI (agy) 会话发送一条 prompt，并记录流式事件日志。"
     )
     parser.add_argument(
+        "--conversation",
         "--thread",
+        dest="conversation",
         required=True,
-        help="目标 Codex thread ID（UUID），不接受会话名称",
+        help="目标 agy 会话的 conversation_id。",
+    )
+    parser.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="执行 agy 的目标工作目录（默认当前目录）。",
     )
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--message", help="直接提供 prompt 文本")
-    source.add_argument("--file", type=Path, help="从 UTF-8 文件读取 prompt")
+    source.add_argument("--message", "-m", help="直接传入 prompt 文本。")
+    source.add_argument("--file", "-f", type=Path, help="从 UTF-8 文件读取 prompt。")
     parser.add_argument(
-        "--codex",
+        "--config",
+        type=Path,
         default=None,
-        help="Codex 可执行文件路径，覆盖 YAML 配置",
+        help="FlowForge-agy YAML 配置文件路径（默认仓库根目录 config.yaml）。",
     )
     parser.add_argument(
-        "--config", type=Path, help="FlowForge YAML 配置文件路径",
+        "--agy",
+        dest="agy_executable",
+        default=None,
+        help="覆盖配置中的 agy 可执行文件名称或路径。",
     )
     parser.add_argument(
-        "--history-dir", type=Path,
-        help="历史根目录，覆盖 YAML 配置",
+        "--mode",
+        choices=sorted(ALLOWED_AGY_MODES),
+        default=None,
+        help="覆盖配置中的 agy 执行模式（accept-edits / auto / plan）。",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="覆盖配置中的模型 slug。",
+    )
+    parser.add_argument(
+        "--dangerously-skip-permissions",
+        action="store_true",
+        default=None,
+        help="跳过所有工具权限确认（覆盖配置）。",
+    )
+    parser.add_argument(
+        "--timeout",
+        dest="print_timeout",
+        default=None,
+        help="覆盖配置中的 --print-timeout（例如 15m）。",
+    )
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=None,
+        help="覆盖配置中的事件日志目录。",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="emit_json",
+        help="以 JSON 格式输出本轮执行结果摘要。",
     )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    try:
-        prompt = read_prompt(args.message, args.file)
-    except (OSError, ValueError) as exc:
-        print(f"错误：{exc}", file=sys.stderr)
-        return 2
+    parser = build_parser()
+    args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
-        codex_executable = args.codex or config.codex_executable
-        return send_prompt(
-            args.thread,
-            prompt,
-            codex_command=codex_executable,
-            history_dir=(args.history_dir.expanduser() if args.history_dir else config.conversation_history_dir),
-            local_timezone=config.timezone,
+        conversation_id = validate_conversation_id(args.conversation)
+        prompt = read_prompt(args.message, args.file)
+        skip_perms = (
+            True
+            if args.dangerously_skip_permissions
+            else config.dangerously_skip_permissions
         )
-    except KeyboardInterrupt:
-        print("错误：投递过程被中断，是否已入队需检查实际状态。", file=sys.stderr)
-        return 130
-    except FileNotFoundError:
-        print(f"错误：找不到 Codex 命令：{codex_executable}", file=sys.stderr)
-        return 127
+
+        def _stream_printer(event: dict[str, Any]) -> None:
+            if args.emit_json:
+                return
+            if event.get("event") == "step_update":
+                su = event.get("step_update", {})
+                delta = su.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    sys.stdout.write(delta)
+                    sys.stdout.flush()
+
+        result = run_prompt(
+            prompt,
+            conversation_id=conversation_id,
+            cwd=args.cwd,
+            agy_executable=args.agy_executable or config.agy_executable,
+            log_dir=args.log_dir if args.log_dir is not None else config.protocol_log_dir,
+            timezone=config.timezone,
+            mode=args.mode if args.mode is not None else config.agy_mode,
+            model=args.model if args.model is not None else config.agy_model,
+            dangerously_skip_permissions=skip_perms,
+            print_timeout=(
+                args.print_timeout if args.print_timeout is not None else config.print_timeout
+            ),
+            on_event=_stream_printer,
+        )
     except (ConfigError, OSError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
-        return 2
+        return 1
 
+    if args.emit_json:
+        print(json.dumps(result.as_dict(), ensure_ascii=False))
+    else:
+        if result.response_text and not result.response_text.endswith("\n"):
+            sys.stdout.write("\n")
+        if result.error:
+            print(f"[FFa] {result.outcome}: {result.error}", file=sys.stderr)
 
-__all__ = [
-    "DEFAULT_HISTORY_DIR", "HistoryError", "append_record",
-    "build_parser", "main", "read_prompt", "send_prompt",
-]
+    if result.outcome == "completed":
+        return 0
+    if result.outcome == "interrupted_or_unknown":
+        return 130
+    return result.returncode if result.returncode not in (None, 0) else 1
 
 
 if __name__ == "__main__":

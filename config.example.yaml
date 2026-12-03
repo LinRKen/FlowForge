@@ -1,11 +1,13 @@
-codex:
-  executable: codex
-
-app_server:
-  socket: "~/.codex/app-server-control/app-server-control.sock"
+agy:
+  executable: agy
+  data_dir: "~/.gemini/antigravity-cli"
+  mode: null
+  model: null
+  dangerously_skip_permissions: false
+  print_timeout: null
 
 paths:
   protocol_logs: logs
-  conversation_history: runtime/history
+  runs: runtime/runs
 
 timezone: Asia/Shanghai

@@ -1,11 +1,15 @@
-# FlowForge
+# FlowForge-agy (FFa)
 
-FlowForge is a local tool for automating code modification workflows around existing Codex CLI sessions.
+FlowForge-agy (FFa) is a local workflow automation tool built around existing **Antigravity CLI (`agy`)** conversations, using a time-shared handoff model around the same `conversation_id` (native `agy` TUI for discussion & deep breakpoint review, headless `agy -p --output-format stream-json` for automated plan execution).
 
-The first listener implementation passively records app-server protocol messages for an existing thread. The interface layer reads and filters those raw records for later scripts. The scripts layer exposes the existing prompt-delivery operation through the new package. See [listener usage](src/flowforge/listener/README.md), [interface usage](src/flowforge/interfaces/README.md), and [scripts usage](src/flowforge/scripts/README.md) for setup and command examples.
+## Setup
 
-## Configuration
+Install Python dependencies (`PyYAML`) with `python3 -m pip install -r requirements.txt`, then optionally copy `config.example.yaml` to the ignored `config.yaml` and edit as needed.
 
-Install the Python dependency with `python3 -m pip install -r requirements.txt`, then copy `config.example.yaml` to the ignored, local `config.yaml` and edit it as needed. If `config.yaml` is absent, FlowForge uses built-in defaults.
+## Layers
 
-Configuration contains the Codex executable, app-server socket, protocol-log directory, conversation-history directory, and timezone. Relative paths are resolved from the FlowForge repository root; `~` is expanded. Invalid YAML, unknown keys, and invalid values produce an error. Command-line options override YAML values, which override built-in defaults. Pass `--config /path/to/config.yaml` to select another file.
+- `flowforge.config`: YAML configuration validation (`agy`, `paths`, `timezone`).
+- `flowforge.agy`: Headless `agy -p --conversation <id> --output-format stream-json` single-turn runner, raw event logging, and soft-deny / `SIGINT` guard.
+- `flowforge.interfaces`: Raw event log reader and dual-source (`transcript.jsonl` + FFa logs) turn attribution (`flowforge` / `tui` / `unknown`).
+- `flowforge.scripts`: Single-turn prompt delivery CLI (`python3 -m flowforge.scripts.prompt`).
+- `flowforge.executor`: Minimal sequential plan executor, `runtime/runs/<run_id>/` ledger, external breakpoints, soft pause (`pause.flag`), explicit resume, and reality state snapshots.

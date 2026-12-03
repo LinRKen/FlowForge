@@ -1,23 +1,21 @@
 # Scripts
 
-The scripts layer exposes executable operations for later workflow logic. The
-first integrated script sends one prompt to an existing Codex thread through
-codex queue.
+Send one prompt turn to an existing Antigravity CLI (`agy`) conversation from the repository root:
 
-Run the canonical module entry point from the repository root:
+~~~bash
+PYTHONPATH=src python3 -m flowforge.scripts.prompt \
+  --conversation '<conversation-id>' \
+  --cwd /path/to/project \
+  --message '只回复 ok。'
+~~~
 
-    PYTHONPATH=src python3 -m flowforge.scripts.prompt \
-      --thread '<thread-id>' \
-      --file '/path/to/prompt.md'
+Or pipe stdin:
 
-The script accepts --message, --file, --codex, --history-dir, and --config. It records
-the input and queue delivery result in the established daily history format,
-then returns the queue exit code. The history writer remains shared with the
-existing notify receiver. Codex executable and history-directory defaults come
-from config.yaml when present; command-line options override those values.
-When using a non-default config with Codex notify, pass the same --config path
-in the notify command configured for Codex. The script does not wait for a
-Codex turn or infer which later output belongs to this request.
+~~~bash
+python3 template/scripts/render_template.py commit_feat | \
+  PYTHONPATH=src python3 -m flowforge.scripts.prompt --conversation '<conversation-id>' --cwd /path/to/project
+~~~
 
-operation.prompt remains available as a backward-compatible entry point and
-forwards to this implementation.
+Options come from `config.yaml` when present and can be overridden on the command line (`--config`, `--agy`, `--mode`, `--model`, `--dangerously-skip-permissions`, `--timeout`, `--log-dir`, `--json`).
+
+Every invocation logs raw `stream-json` events and exact `step_index` sets under `logs/YYYY-MM-DD/<conversation-id>.jsonl` without injecting any tracking markers into the prompt. Headless soft-denies (`denied_actions` or stderr permission notices) and tool errors are explicitly flagged as `failed` instead of silently succeeding.

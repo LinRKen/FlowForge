@@ -6,9 +6,7 @@ from zoneinfo import ZoneInfo
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LOG_DIR = REPOSITORY_ROOT / "logs"
-DEFAULT_HISTORY_DIR = REPOSITORY_ROOT / "runtime" / "history"
-DEFAULT_APP_SERVER_SOCKET = (
-    Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
-)
-DEFAULT_CODEX_EXECUTABLE = "codex"
+DEFAULT_RUNS_DIR = REPOSITORY_ROOT / "runtime" / "runs"
+DEFAULT_AGY_DATA_DIR = Path.home() / ".gemini" / "antigravity-cli"
+DEFAULT_AGY_EXECUTABLE = "agy"
 LOG_TIMEZONE = ZoneInfo("Asia/Shanghai")

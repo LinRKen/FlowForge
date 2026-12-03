@@ -7,7 +7,7 @@
 - 顶层的 `units` 按数组顺序执行；`id` 是计划内唯一的整数，只用来标识单元。
 - 每个单元保留相同的八个键，按示例顺序书写。不适用的字段填 JSON 的 `null`。`caption` 是给人看的标题，`note` 是备注，默认填 `null`。
 - `scope` 记录提交说明首行的前缀，例如 `feat(schema)`；`source_branch` 和 `target_branch` 记录实际分支名。不涉及 Git 时，这三个字段可以填 `null`。
-- 直接给 Codex 发送文本时填 `prompt`，把 `script` 设为 `null`；由脚本处理时填 `script`，把 `prompt` 设为 `null`。`script` 是一条完整的 Bash 命令行，参数和引号都写在同一个 JSON 字符串中。其他字段不会自动加入 prompt 或作为命令参数。
+- 直接给 Antigravity（agy）发送文本时填 `prompt`，把 `script` 设为 `null`；由脚本处理时填 `script`，把 `prompt` 设为 `null`。`script` 是一条完整的 Bash 命令行，参数和引号都写在同一个 JSON 字符串中。其他字段不会自动加入 prompt 或作为命令参数。
 
 复制单元对象即可扩展计划。填写时，`id` 应改为不带引号的整数，不适用的值应改为不带引号的 `null`，其余内容保留为 JSON 字符串。目前这里只记录计划格式，FF 尚未实现计划执行。
 
@@ -47,9 +47,9 @@ python3 template/scripts/render_command.py commit_feat
 
 脚本逐层展开引用，在全部成功后将结果输出到标准输出；文件缺失、无效引用、引用越界或循环引用会报告到标准错误并返回非零状态，不输出部分结果。
 
-脚本只处理文本，不运行模板中的 Bash 命令。当前四个 prompt 用于生成命令供检查，由收到 prompt 的 Codex 根据上下文及只读检查填写内容，暂不执行提交。
+脚本只处理文本，不运行模板中的 Bash 命令。当前四个 prompt 用于生成命令供检查，由收到 prompt 的 Antigravity（agy）根据上下文及只读检查填写内容，暂不执行提交。
 
-feat、fix 和 test 的命令结构为分支检查、git add、git commit，通过 && 连接。文件路径列表由 Codex 按本次提交范围填写，每个路径分别进行 Bash 引号处理，路径以命令执行目录为准。已有暂存内容也会进入提交，需要一并检查；无须新增暂存内容时，生成的命令应省略 git add 步骤。
+feat、fix 和 test 的命令结构为分支检查、git add、git commit，通过 && 连接。文件路径列表由 Antigravity（agy）按本次提交范围填写，每个路径分别进行 Bash 引号处理，路径以命令执行目录为准。已有暂存内容也会进入提交，需要一并检查；无须新增暂存内容时，生成的命令应省略 git add 步骤。
 
 test 自身修改的验证内容和主动暂存的文件应位于 smoke/ 内；从代码分支合法合并引入的生产代码变化需单独区分。
 

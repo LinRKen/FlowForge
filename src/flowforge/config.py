@@ -1,4 +1,4 @@
-"""Load and validate FlowForge's local YAML configuration."""
+"""Load and validate FlowForge-agy's local YAML configuration."""
 
 from __future__ import annotations
 
@@ -10,28 +10,33 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 
 from flowforge.defaults import (
-    DEFAULT_APP_SERVER_SOCKET,
-    DEFAULT_CODEX_EXECUTABLE,
-    DEFAULT_HISTORY_DIR,
+    DEFAULT_AGY_DATA_DIR,
+    DEFAULT_AGY_EXECUTABLE,
     DEFAULT_LOG_DIR,
+    DEFAULT_RUNS_DIR,
     LOG_TIMEZONE,
     REPOSITORY_ROOT,
 )
 
 
 DEFAULT_CONFIG_PATH = REPOSITORY_ROOT / "config.yaml"
+ALLOWED_AGY_MODES = frozenset({"accept-edits", "auto", "plan"})
 
 
 class ConfigError(ValueError):
-    """The FlowForge YAML configuration is invalid or cannot be read."""
+    """The FlowForge-agy YAML configuration is invalid or cannot be read."""
 
 
 @dataclass(frozen=True)
 class FlowForgeConfig:
-    codex_executable: str = DEFAULT_CODEX_EXECUTABLE
-    app_server_socket: Path = DEFAULT_APP_SERVER_SOCKET
+    agy_executable: str = DEFAULT_AGY_EXECUTABLE
+    agy_data_dir: Path = DEFAULT_AGY_DATA_DIR
+    agy_mode: str | None = None
+    agy_model: str | None = None
+    dangerously_skip_permissions: bool = False
+    print_timeout: str | None = None
     protocol_log_dir: Path = DEFAULT_LOG_DIR
-    conversation_history_dir: Path = DEFAULT_HISTORY_DIR
+    runs_dir: Path = DEFAULT_RUNS_DIR
     timezone: ZoneInfo = LOG_TIMEZONE
 
 
@@ -59,10 +64,18 @@ def _path(value: Any, name: str, default: Path) -> Path:
     return path if path.is_absolute() else REPOSITORY_ROOT / path
 
 
+def _optional_str(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{name} must be null or a non-empty string")
+    return value.strip()
+
+
 def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     """Load config.yaml, falling back to built-in defaults when it is absent.
 
-    Relative paths are anchored at the FlowForge repository root, regardless
+    Relative paths are anchored at the FlowForge-agy repository root, regardless
     of the process's current working directory.
     """
     config_path = Path(path).expanduser() if path is not None else DEFAULT_CONFIG_PATH
@@ -81,26 +94,43 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     if raw is None:
         raw = {}
     root = _mapping(raw, "configuration")
-    _check_keys(root, {"codex", "app_server", "paths", "timezone"}, "top-level")
+    _check_keys(root, {"agy", "paths", "timezone"}, "top-level")
 
-    codex = _mapping(root.get("codex", {}), "codex")
-    _check_keys(codex, {"executable"}, "codex")
-    executable = codex.get("executable", DEFAULT_CODEX_EXECUTABLE)
+    agy = _mapping(root.get("agy", {}), "agy")
+    _check_keys(
+        agy,
+        {
+            "executable",
+            "data_dir",
+            "mode",
+            "model",
+            "dangerously_skip_permissions",
+            "print_timeout",
+        },
+        "agy",
+    )
+    executable = agy.get("executable", DEFAULT_AGY_EXECUTABLE)
     if not isinstance(executable, str) or not executable.strip():
-        raise ConfigError("codex.executable must be a non-empty string")
+        raise ConfigError("agy.executable must be a non-empty string")
+    agy_data_dir = _path(agy.get("data_dir"), "agy.data_dir", DEFAULT_AGY_DATA_DIR)
 
-    app_server = _mapping(root.get("app_server", {}), "app_server")
-    _check_keys(app_server, {"socket"}, "app_server")
-    socket_path = _path(app_server.get("socket"), "app_server.socket", DEFAULT_APP_SERVER_SOCKET)
+    agy_mode = _optional_str(agy.get("mode"), "agy.mode")
+    if agy_mode is not None and agy_mode not in ALLOWED_AGY_MODES:
+        allowed_list = ", ".join(sorted(ALLOWED_AGY_MODES))
+        raise ConfigError(f"agy.mode must be one of {allowed_list} or null")
+
+    agy_model = _optional_str(agy.get("model"), "agy.model")
+
+    skip_perms = agy.get("dangerously_skip_permissions", False)
+    if not isinstance(skip_perms, bool):
+        raise ConfigError("agy.dangerously_skip_permissions must be a boolean")
+
+    print_timeout = _optional_str(agy.get("print_timeout"), "agy.print_timeout")
 
     paths = _mapping(root.get("paths", {}), "paths")
-    _check_keys(paths, {"protocol_logs", "conversation_history"}, "paths")
+    _check_keys(paths, {"protocol_logs", "runs"}, "paths")
     log_dir = _path(paths.get("protocol_logs"), "paths.protocol_logs", DEFAULT_LOG_DIR)
-    history_dir = _path(
-        paths.get("conversation_history"),
-        "paths.conversation_history",
-        DEFAULT_HISTORY_DIR,
-    )
+    runs_dir = _path(paths.get("runs"), "paths.runs", DEFAULT_RUNS_DIR)
 
     timezone_name = root.get("timezone", LOG_TIMEZONE.key)
     if not isinstance(timezone_name, str) or not timezone_name.strip():
@@ -108,12 +138,16 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     try:
         timezone = ZoneInfo(timezone_name)
     except ZoneInfoNotFoundError as exc:
-        raise ConfigError(f"unknown timezone: {timezone_name}") from exc
+        raise ConfigError(f"unknown timezone: {timezone_name!r}") from exc
 
     return FlowForgeConfig(
-        codex_executable=executable,
-        app_server_socket=socket_path,
+        agy_executable=executable.strip(),
+        agy_data_dir=agy_data_dir,
+        agy_mode=agy_mode,
+        agy_model=agy_model,
+        dangerously_skip_permissions=skip_perms,
+        print_timeout=print_timeout,
         protocol_log_dir=log_dir,
-        conversation_history_dir=history_dir,
+        runs_dir=runs_dir,
         timezone=timezone,
     )
