@@ -9,5 +9,11 @@ agy:
 paths:
   protocol_logs: logs
   runs: runtime/runs
+  plans: runtime/plans
+  threads_file: null
+
+web:
+  host: 127.0.0.1
+  port: 8765
 
 timezone: Asia/Shanghai

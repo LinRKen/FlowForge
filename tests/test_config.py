@@ -3,21 +3,28 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from zoneinfo import ZoneInfo
 
+import flowforge.config as config_mod
 from flowforge.config import ConfigError, DEFAULT_CONFIG, load_config
 from flowforge.defaults import (
     DEFAULT_AGY_DATA_DIR,
     DEFAULT_AGY_EXECUTABLE,
     DEFAULT_LOG_DIR,
+    DEFAULT_PLANS_DIR,
     DEFAULT_RUNS_DIR,
+    DEFAULT_WEB_HOST,
+    DEFAULT_WEB_PORT,
     REPOSITORY_ROOT,
 )
 
 
 class ConfigTests(unittest.TestCase):
     def test_missing_default_file_uses_existing_defaults(self) -> None:
-        config = load_config()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.object(config_mod, "DEFAULT_CONFIG_PATH", Path(tmpdir) / "missing.yaml"):
+                config = load_config()
         self.assertEqual(config.agy_executable, DEFAULT_AGY_EXECUTABLE)
         self.assertEqual(config.agy_data_dir, DEFAULT_AGY_DATA_DIR)
         self.assertIsNone(config.agy_mode)
@@ -26,6 +33,9 @@ class ConfigTests(unittest.TestCase):
         self.assertIsNone(config.print_timeout)
         self.assertEqual(config.protocol_log_dir, DEFAULT_LOG_DIR)
         self.assertEqual(config.runs_dir, DEFAULT_RUNS_DIR)
+        self.assertEqual(config.plans_dir, DEFAULT_PLANS_DIR)
+        self.assertEqual(config.web_host, DEFAULT_WEB_HOST)
+        self.assertEqual(config.web_port, DEFAULT_WEB_PORT)
         self.assertEqual(config.timezone, ZoneInfo("Asia/Shanghai"))
         self.assertEqual(config, DEFAULT_CONFIG)
 
@@ -50,6 +60,10 @@ agy:
 paths:
   protocol_logs: custom_logs
   runs: custom_runs
+  plans: custom_plans
+web:
+  host: 127.0.0.1
+  port: 9001
 timezone: UTC
 """,
                 encoding="utf-8",
@@ -63,6 +77,9 @@ timezone: UTC
             self.assertEqual(config.print_timeout, "10m")
             self.assertEqual(config.protocol_log_dir, REPOSITORY_ROOT / "custom_logs")
             self.assertEqual(config.runs_dir, REPOSITORY_ROOT / "custom_runs")
+            self.assertEqual(config.plans_dir, REPOSITORY_ROOT / "custom_plans")
+            self.assertEqual(config.web_host, "127.0.0.1")
+            self.assertEqual(config.web_port, 9001)
             self.assertEqual(config.timezone, ZoneInfo("UTC"))
 
     def test_absolute_paths_are_preserved(self) -> None:
@@ -92,6 +109,10 @@ paths:
             "timezone: Not/A_Real_Zone",
             "agy: [not, a, mapping]",
             "invalid: yaml: [",
+            "web:\n  port: 0",
+            "web:\n  port: 70000",
+            "web:\n  port: true",
+            "web:\n  host: ''",
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
             for idx, content in enumerate(bad_configs):

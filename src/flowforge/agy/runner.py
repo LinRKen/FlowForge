@@ -124,6 +124,7 @@ def run_prompt(
     dangerously_skip_permissions: bool = False,
     print_timeout: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> AgyTurnResult:
     """Run one headless agy prompt turn without injecting any FlowForge markers."""
     if not isinstance(prompt, str) or not prompt.strip():
@@ -183,6 +184,8 @@ def run_prompt(
         errors="replace",
         bufsize=1,
     )
+    if on_process is not None:
+        on_process(proc)
     assert proc.stdout is not None
     assert proc.stderr is not None
 
@@ -313,6 +316,8 @@ def run_prompt(
             pass
 
     returncode = proc.wait()
+    if on_process is not None:
+        on_process(None)
     stderr_thread.join(timeout=5)
     try:
         proc.stderr.close()

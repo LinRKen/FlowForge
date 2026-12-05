@@ -13,7 +13,10 @@ from flowforge.defaults import (
     DEFAULT_AGY_DATA_DIR,
     DEFAULT_AGY_EXECUTABLE,
     DEFAULT_LOG_DIR,
+    DEFAULT_PLANS_DIR,
     DEFAULT_RUNS_DIR,
+    DEFAULT_WEB_HOST,
+    DEFAULT_WEB_PORT,
     LOG_TIMEZONE,
     REPOSITORY_ROOT,
 )
@@ -37,6 +40,10 @@ class FlowForgeConfig:
     print_timeout: str | None = None
     protocol_log_dir: Path = DEFAULT_LOG_DIR
     runs_dir: Path = DEFAULT_RUNS_DIR
+    plans_dir: Path = DEFAULT_PLANS_DIR
+    threads_file: Path | None = None
+    web_host: str = DEFAULT_WEB_HOST
+    web_port: int = DEFAULT_WEB_PORT
     timezone: ZoneInfo = LOG_TIMEZONE
 
 
@@ -60,6 +67,15 @@ def _path(value: Any, name: str, default: Path) -> Path:
         return default
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{name} must be a non-empty path string")
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else REPOSITORY_ROOT / path
+
+
+def _optional_path(value: Any, name: str) -> Path | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{name} must be null or a non-empty path string")
     path = Path(value).expanduser()
     return path if path.is_absolute() else REPOSITORY_ROOT / path
 
@@ -94,7 +110,7 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     if raw is None:
         raw = {}
     root = _mapping(raw, "configuration")
-    _check_keys(root, {"agy", "paths", "timezone"}, "top-level")
+    _check_keys(root, {"agy", "paths", "web", "timezone"}, "top-level")
 
     agy = _mapping(root.get("agy", {}), "agy")
     _check_keys(
@@ -128,9 +144,20 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     print_timeout = _optional_str(agy.get("print_timeout"), "agy.print_timeout")
 
     paths = _mapping(root.get("paths", {}), "paths")
-    _check_keys(paths, {"protocol_logs", "runs"}, "paths")
+    _check_keys(paths, {"protocol_logs", "runs", "plans", "threads_file"}, "paths")
     log_dir = _path(paths.get("protocol_logs"), "paths.protocol_logs", DEFAULT_LOG_DIR)
     runs_dir = _path(paths.get("runs"), "paths.runs", DEFAULT_RUNS_DIR)
+    plans_dir = _path(paths.get("plans"), "paths.plans", DEFAULT_PLANS_DIR)
+    threads_file = _optional_path(paths.get("threads_file"), "paths.threads_file")
+
+    web_cfg = _mapping(root.get("web", {}), "web")
+    _check_keys(web_cfg, {"host", "port"}, "web")
+    web_host = web_cfg.get("host", DEFAULT_WEB_HOST)
+    if not isinstance(web_host, str) or not web_host.strip():
+        raise ConfigError("web.host must be a non-empty string")
+    web_port = web_cfg.get("port", DEFAULT_WEB_PORT)
+    if not isinstance(web_port, int) or isinstance(web_port, bool) or not (1 <= web_port <= 65535):
+        raise ConfigError("web.port must be an integer between 1 and 65535")
 
     timezone_name = root.get("timezone", LOG_TIMEZONE.key)
     if not isinstance(timezone_name, str) or not timezone_name.strip():
@@ -149,5 +176,9 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
         print_timeout=print_timeout,
         protocol_log_dir=log_dir,
         runs_dir=runs_dir,
+        plans_dir=plans_dir,
+        threads_file=threads_file,
+        web_host=web_host.strip(),
+        web_port=web_port,
         timezone=timezone,
     )

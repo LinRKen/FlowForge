@@ -1,5 +1,6 @@
 logs/
 runtime/runs/
+runtime/plans/
 runtime/history/
 config.yaml
 __pycache__/
