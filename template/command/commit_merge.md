@@ -1,4 +1,4 @@
-[[ "$(git branch --show-current)" == test/* || "$(git branch --show-current)" == main ]] && \
+[[ "$(git branch --show-current)" == "<target_branch>" ]] && \
 git commit -F - <<'COMMIT_MESSAGE'
 {{message/merge}}
 COMMIT_MESSAGE
