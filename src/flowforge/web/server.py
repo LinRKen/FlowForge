@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import mimetypes
+import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
+from uuid import uuid4
 
 from aiohttp import web
 
@@ -20,7 +26,9 @@ from flowforge.executor.engine import (
 )
 from flowforge.executor.plan import PlanError, validate_plan_mapping
 from flowforge.executor.plan_sync import (
+    PlansMdConflictError,
     compile_plans_md,
+    inspect_plans_md_status,
     send_prompt_with_config,
     sync_plan_to_plans_md,
 )
@@ -48,6 +56,27 @@ from flowforge.web.threads import (
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CONFIG_KEY: web.AppKey[FlowForgeConfig] = web.AppKey("config", FlowForgeConfig)
 MANAGER_KEY: web.AppKey[RunManager] = web.AppKey("manager", RunManager)
+ALLOWED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MIME_TO_EXT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+}
+
+
+def _compute_static_version() -> str:
+    parts: list[str] = []
+    if STATIC_DIR.is_dir():
+        for p in sorted(STATIC_DIR.iterdir()):
+            if p.is_file() and p.suffix in {".html", ".js", ".css"}:
+                st = p.stat()
+                parts.append(f"{p.name}:{st.st_mtime_ns}:{st.st_size}")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
 def _json_error(status: int, message: str) -> web.Response:
@@ -103,10 +132,61 @@ def create_app(
 ) -> web.Application:
     cfg = config or load_config()
     run_manager = manager or RunManager(cfg)
+    boot_id = uuid4().hex[:12]
 
-    app = web.Application(middlewares=[_error_middleware, _no_cache_static_middleware])
+    app = web.Application(
+        middlewares=[_error_middleware, _no_cache_static_middleware],
+        client_max_size=20 * 1024 * 1024,
+    )
     app[CONFIG_KEY] = cfg
     app[MANAGER_KEY] = run_manager
+    uploads_dir = (cfg.runs_dir.expanduser().resolve().parent / "uploads").resolve()
+
+    def _allowed_media_roots() -> list[Path]:
+        roots: list[Path] = [
+            uploads_dir,
+            cfg.agy_data_dir.expanduser().resolve(),
+            REPOSITORY_ROOT.resolve(),
+        ]
+        reg = load_threads_registry(cfg.threads_file)
+        for item in reg.get("threads", []):
+            raw_cwd = item.get("cwd")
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                cwd_resolved = Path(raw_cwd.strip()).expanduser().resolve()
+                if cwd_resolved.is_dir():
+                    roots.append(cwd_resolved)
+                    for anc in (cwd_resolved, *cwd_resolved.parents):
+                        if (anc / ".git").exists():
+                            roots.append(anc)
+                            break
+        deduped: list[Path] = []
+        seen: set[Path] = set()
+        for r in roots:
+            if r not in seen:
+                seen.add(r)
+                deduped.append(r)
+        return deduped
+
+    def _resolve_allowed_image(raw_path: str) -> Path:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("path 不能为空。")
+        candidate = Path(raw_path.strip()).expanduser()
+        if not candidate.is_absolute():
+            raise ValueError("媒体路径必须是绝对路径。")
+        target = candidate.resolve()
+        if target.suffix.lower() not in ALLOWED_IMAGE_EXTS:
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "仅允许读取常见光栅图片文件（png/jpg/gif/webp/bmp）。"}, ensure_ascii=False),
+                content_type="application/json",
+            )
+        if not any(target.is_relative_to(root) for root in _allowed_media_roots()):
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "拒绝访问：目标图片不在允许的工作区或附件目录范围内。"}, ensure_ascii=False),
+                content_type="application/json",
+            )
+        if not target.is_file():
+            raise FileNotFoundError(f"找不到图片文件：{target}")
+        return target
 
     async def _on_shutdown(application: web.Application) -> None:
         application[MANAGER_KEY].shutdown()
@@ -132,11 +212,17 @@ def create_app(
                     "model": cfg.agy_model,
                     "dangerously_skip_permissions": cfg.dangerously_skip_permissions,
                     "print_timeout": cfg.print_timeout,
+                    "warn_after": cfg.agy_warn_after,
                     "allowed_modes": sorted(ALLOWED_AGY_MODES),
                 },
                 "web": {
                     "host": cfg.web_host,
                     "port": cfg.web_port,
+                },
+                "runtime": {
+                    "boot_id": boot_id,
+                    "active_tasks": run_manager.active_task_count(),
+                    "static_version": _compute_static_version(),
                 },
             }
         )
@@ -172,6 +258,23 @@ def create_app(
         name = request.query.get("name")
         path = request.query.get("path")
         return web.json_response(load_plan_file(cfg.plans_dir, name=name, path=path))
+
+    async def handle_plans_projects(_request: web.Request) -> web.Response:
+        reg = load_threads_registry(cfg.threads_file)
+        items: list[dict[str, Any]] = []
+        for item in reg["threads"]:
+            plans_md = item.get("plans_md")
+            if isinstance(plans_md, str) and plans_md.strip():
+                status = inspect_plans_md_status(Path(plans_md))
+                items.append({**item, "status": status})
+        return web.json_response(
+            {
+                "threads_file": reg["path"],
+                "exists": reg["exists"],
+                "error": reg["error"],
+                "items": items,
+            }
+        )
 
     async def handle_plans_validate(request: web.Request) -> web.Response:
         body = await _read_json_body(request)
@@ -217,6 +320,7 @@ def create_app(
                 "raw": compiled.plan.raw,
                 "unit_count": len(compiled.plan.units),
                 "suggested_breakpoints": list(compiled.suggested_breakpoints),
+                "sha256": compiled.sha256,
             }
         )
 
@@ -229,13 +333,45 @@ def create_app(
         phase = body.get("phase")
         if phase is not None and not isinstance(phase, str):
             raise ValueError("phase 必须为字符串或 null。")
+        expected_sha256 = body.get("expected_sha256")
+        if expected_sha256 is not None and not isinstance(expected_sha256, str):
+            raise ValueError("expected_sha256 必须为字符串或 null。")
+        save_plan_name = body.get("save_plan_name")
+        if save_plan_name is not None and not isinstance(save_plan_name, str):
+            raise ValueError("save_plan_name 必须为字符串或 null。")
         dry_run = bool(body.get("dry_run", False))
-        res = sync_plan_to_plans_md(
-            md_path,
-            body.get("raw"),
-            phase=phase,
-            dry_run=dry_run,
-        )
+        force = bool(body.get("force", False))
+
+        try:
+            res = sync_plan_to_plans_md(
+                md_path,
+                body.get("raw"),
+                phase=phase,
+                dry_run=dry_run,
+                expected_sha256=expected_sha256,
+                force=force,
+            )
+        except PlansMdConflictError as exc:
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "code": "plans_md_conflict",
+                    "plans_md_path": str(exc.plans_md_path),
+                    "expected_sha256": exc.expected_sha256,
+                    "current_sha256": exc.current_sha256,
+                    "diff": exc.diff,
+                },
+                status=409,
+            )
+
+        saved_plan = None
+        if not dry_run and isinstance(save_plan_name, str) and save_plan_name.strip():
+            saved_plan = save_plan_file(
+                cfg.plans_dir,
+                raw_plan=body.get("raw"),
+                name=save_plan_name.strip(),
+            )
+
         return web.json_response(
             {
                 "plans_md_path": str(res.plans_md_path),
@@ -245,6 +381,9 @@ def create_app(
                 "dry_run": res.dry_run,
                 "diff": res.diff,
                 "sync_prompt": res.sync_prompt,
+                "previous_sha256": res.previous_sha256,
+                "new_sha256": res.new_sha256,
+                "saved_plan": saved_plan,
             }
         )
 
@@ -715,6 +854,72 @@ def create_app(
         result = await loop.run_in_executor(None, lambda: compact_conversation(cfg, conv_id))
         return web.json_response(result)
 
+    async def handle_conversation_upload(request: web.Request) -> web.Response:
+        conv_id = validate_conversation_id(request.match_info["conv_id"])
+        reader = await request.multipart()
+        file_part = None
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "file":
+                file_part = part
+                break
+        if file_part is None:
+            raise ValueError("缺少 file 上传字段。")
+
+        orig_name = Path(file_part.filename or "image.png").name
+        ext = Path(orig_name).suffix.lower()
+        ctype = (file_part.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if not ext and ctype in _MIME_TO_EXT:
+            ext = _MIME_TO_EXT[ctype]
+        if ext not in ALLOWED_IMAGE_EXTS:
+            raise ValueError("仅支持上传 png / jpg / jpeg / gif / webp / bmp 格式图片。")
+
+        chunks: list[bytes] = []
+        total_size = 0
+        while True:
+            chunk = await file_part.read_chunk(size=65536)
+            if not chunk:
+                break
+            total_size += len(chunk)
+            if total_size > MAX_UPLOAD_IMAGE_BYTES:
+                return _json_error(413, f"单张图片不能超过 {MAX_UPLOAD_IMAGE_BYTES // (1024 * 1024)} MB。")
+            chunks.append(chunk)
+        if total_size == 0:
+            raise ValueError("上传的图片内容为空。")
+
+        safe_stem = _SAFE_FILENAME_RE.sub("_", Path(orig_name).stem).strip("._-") or "image"
+        stamp = datetime.now(cfg.timezone).strftime("%Y%m%d-%H%M%S")
+        dest_dir = uploads_dir / conv_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = (dest_dir / f"{stamp}-{uuid4().hex[:8]}-{safe_stem[:48]}{ext}").resolve()
+        dest_path.write_bytes(b"".join(chunks))
+
+        guessed_mime = ctype or mimetypes.guess_type(str(dest_path))[0] or "application/octet-stream"
+        return web.json_response(
+            {
+                "path": str(dest_path),
+                "url": f"/api/media?path={quote(str(dest_path), safe='')}",
+                "name": orig_name,
+                "size": total_size,
+                "mime": guessed_mime,
+            }
+        )
+
+    async def handle_media_get(request: web.Request) -> web.StreamResponse:
+        raw_path = request.query.get("path")
+        if raw_path is None:
+            raise ValueError("缺少 path 查询参数。")
+        target = _resolve_allowed_image(raw_path)
+        return web.FileResponse(
+            target,
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     app.router.add_get("/", handle_index)
     app.router.add_static("/static", STATIC_DIR, show_index=False)
 
@@ -726,6 +931,7 @@ def create_app(
 
     app.router.add_get("/api/plans", handle_plans_list)
     app.router.add_get("/api/plans/load", handle_plans_load)
+    app.router.add_get("/api/plans/projects", handle_plans_projects)
     app.router.add_post("/api/plans/validate", handle_plans_validate)
     app.router.add_post("/api/plans/save", handle_plans_save)
     app.router.add_post("/api/plans/import-md", handle_plans_import_md)
@@ -734,9 +940,11 @@ def create_app(
     app.router.add_delete("/api/plans/{name}", handle_plans_delete)
 
     app.router.add_get("/api/threads", handle_threads_list)
+    app.router.add_get("/api/media", handle_media_get)
     app.router.add_get("/api/conversations/{conv_id}/turns", handle_conversation_turns)
     app.router.add_get("/api/conversations/{conv_id}/slash-commands", handle_conversation_slash_commands)
     app.router.add_get("/api/conversations/{conv_id}/stream", handle_conversation_stream)
+    app.router.add_post("/api/conversations/{conv_id}/uploads", handle_conversation_upload)
     app.router.add_post("/api/conversations/{conv_id}/chat", handle_conversation_chat)
     app.router.add_post("/api/conversations/{conv_id}/interrupt", handle_conversation_interrupt)
     app.router.add_post("/api/conversations/{conv_id}/compact", handle_conversation_compact)

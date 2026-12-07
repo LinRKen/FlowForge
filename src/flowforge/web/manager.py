@@ -77,6 +77,17 @@ class RunManager:
             conv_ids = list(self._conv_active.keys())
         return {cid: self.get_conversation_status(cid) for cid in conv_ids}
 
+    def active_task_count(self) -> int:
+        with self._lock:
+            live_ids: set[int] = set()
+            for th in self._active_threads.values():
+                if th.is_alive():
+                    live_ids.add(id(th))
+            for th in self._conv_threads.values():
+                if th.is_alive():
+                    live_ids.add(id(th))
+            return max(len(live_ids), len(self._conv_active))
+
     def _effective_config(self, overrides: dict[str, Any] | None = None) -> FlowForgeConfig:
         if not overrides:
             return self.config
@@ -92,6 +103,9 @@ class RunManager:
         timeout = overrides.get("print_timeout", self.config.print_timeout)
         if isinstance(timeout, str) and not timeout.strip():
             timeout = None
+        warn_after = overrides.get("warn_after", self.config.agy_warn_after)
+        if isinstance(warn_after, str) and not warn_after.strip():
+            warn_after = None
         skip_perms = overrides.get(
             "dangerously_skip_permissions",
             self.config.dangerously_skip_permissions,
@@ -104,6 +118,7 @@ class RunManager:
             agy_model=model,
             dangerously_skip_permissions=skip_perms,
             print_timeout=timeout,
+            agy_warn_after=warn_after,
         )
 
     def _publish(self, run_id: str, event: dict[str, Any]) -> None:
@@ -476,6 +491,7 @@ class RunManager:
                     model=eff_cfg.agy_model,
                     dangerously_skip_permissions=eff_cfg.dangerously_skip_permissions,
                     print_timeout=eff_cfg.print_timeout,
+                    warn_after=eff_cfg.agy_warn_after,
                     on_event=_on_event,
                     on_process=lambda proc: self._set_conv_process(conv_id, proc),
                 )

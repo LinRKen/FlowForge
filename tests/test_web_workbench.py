@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import stat
 import sys
@@ -9,6 +10,7 @@ import unittest
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 
 from flowforge.config import FlowForgeConfig, load_config
@@ -286,6 +288,37 @@ class WebWorkbenchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any(e.get("type") == "unit_end" and e.get("outcome") == "interrupted_or_unknown" for e in events)
         )
+
+    async def test_image_upload_and_media_allowlist(self) -> None:
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        form = aiohttp.FormData()
+        form.add_field("file", tiny_png, filename="shot.png", content_type="image/png")
+        r_up = await self.client.post("/api/conversations/conv-wb-1/uploads", data=form)
+        self.assertEqual(r_up.status, 200)
+        up = await r_up.json()
+        saved_path = Path(up["path"])
+        self.assertTrue(saved_path.is_file())
+        self.assertIn("uploads/conv-wb-1/", str(saved_path))
+        self.assertEqual(up["size"], len(tiny_png))
+
+        r_get = await self.client.get(up["url"])
+        self.assertEqual(r_get.status, 200)
+        self.assertEqual(r_get.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(await r_get.read(), tiny_png)
+
+        bad_form = aiohttp.FormData()
+        bad_form.add_field("file", b"not an image", filename="note.txt", content_type="text/plain")
+        r_bad_up = await self.client.post("/api/conversations/conv-wb-1/uploads", data=bad_form)
+        self.assertEqual(r_bad_up.status, 400)
+
+        r_passwd = await self.client.get("/api/media", params={"path": "/etc/passwd"})
+        self.assertEqual(r_passwd.status, 403)
+
+        outside_png = Path("/tmp/ffa-outside-allowlist-test.png")
+        r_outside = await self.client.get("/api/media", params={"path": str(outside_png)})
+        self.assertEqual(r_outside.status, 403)
 
 
 if __name__ == "__main__":
