@@ -17,6 +17,12 @@ function emptyPlan() {
   return { units: [createDefaultUnit(1)] };
 }
 
+function detectCommitPlaceholder(script) {
+  if (typeof script !== "string") return null;
+  const m = script.trim().match(/^(?:python3|python)\s+['"]?(?:.+\/)?template\/scripts\/render_template\.py['"]?\s+(?:\.\/template\/prompt\/)?(commit_(?:feat|fix|test|merge))(?:\.md)?\s*$/);
+  return m ? `@${m[1]}` : null;
+}
+
 async function fetchRegisteredThreads() {
   const data = await apiFetch("/api/threads").catch(() => ({ threads: [] }));
   return Array.isArray(data.threads) ? data.threads : [];
@@ -24,11 +30,34 @@ async function fetchRegisteredThreads() {
 
 export function createPlanStudio(container, ctx) {
   const state = {
+    isVisible: false,
     plans: [],
+    projectPlans: [],
+    projectPlansError: null,
+    activeConversations: {},
+    latestRunByConv: new Map(),
+    runningPlanNames: new Set(),
+    lastRenderedRunningUnitId: null,
     templates: [],
     activeSource: { kind: "new", name: "new-plan.json", path: null },
     linkedPlansMdPath: null,
     linkedPhase: null,
+    linkedProjectName: null,
+    linkedConvId: null,
+    linkedBaseSha256: null,
+    autoSyncEnabled: true,
+    dirty: false,
+    syncState: "idle", // idle | pending | syncing | synced | invalid | conflict | error
+    syncMessage: "",
+    lastSyncedAt: null,
+    conflictDiff: "",
+    conflictDiskSha256: null,
+    emptyProjectContext: null,
+    debounceTimer: null,
+    pollTimer: null,
+    validationSeq: 0,
+    syncInFlight: false,
+    resyncAfterInFlight: false,
     plan: emptyPlan(),
     breakpoints: new Set(),
     selectedIdx: 0,
@@ -38,27 +67,202 @@ export function createPlanStudio(container, ctx) {
     dragIdx: null,
   };
 
+  function cancelPendingAutoSync() {
+    if (state.debounceTimer) {
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = null;
+    }
+  }
+
+  function clearProjectLink() {
+    cancelPendingAutoSync();
+    state.linkedPlansMdPath = null;
+    state.linkedPhase = null;
+    state.linkedProjectName = null;
+    state.linkedConvId = null;
+    state.linkedBaseSha256 = null;
+    state.emptyProjectContext = null;
+    state.dirty = false;
+    state.syncState = "idle";
+    state.syncMessage = "";
+    state.lastSyncedAt = null;
+    state.conflictDiff = "";
+    state.conflictDiskSha256 = null;
+    state.resyncAfterInFlight = false;
+  }
+
   async function validateCurrent() {
+    const seq = ++state.validationSeq;
+    let nextVal;
     try {
-      const res = await apiFetch("/api/plans/validate", {
+      nextVal = await apiFetch("/api/plans/validate", {
         method: "POST",
         body: { raw: state.plan },
       });
-      state.validation = res;
     } catch (err) {
-      state.validation = { valid: false, error: err.message };
+      nextVal = { valid: false, error: err.message };
     }
+    if (seq !== state.validationSeq) return false;
+    state.validation = nextVal;
     renderValidationBar();
+    return true;
   }
 
   function syncRawText() {
     state.rawText = JSON.stringify(state.plan, null, 2);
   }
 
-  async function loadBuiltinList() {
+  function renderProjectListOnly() {
+    const heading = container.querySelector("#studio-projects-heading");
+    if (heading) {
+      const runningCount = state.projectPlans.filter((item) => {
+        const rt = state.activeConversations[item.conversation_id];
+        return Boolean(rt && rt.active && rt.kind === "plan_run");
+      }).length;
+      heading.innerHTML = runningCount > 0
+        ? `项目 PLANS.md（自动双向同步）· <span class="badge badge-running" style="font-size:10px; padding:1px 6px;">${runningCount} 执行中</span>`
+        : "项目 PLANS.md（自动双向同步）";
+    }
+    const box = container.querySelector("#studio-project-list");
+    if (!box) return;
+    if (state.projectPlansError) {
+      box.innerHTML = `<div class="alert alert-err" style="font-size:12px;">项目列表加载失败：${esc(state.projectPlansError)}（若刚升级过代码请确认后端已重启）</div>`;
+      return;
+    }
+    if (!state.projectPlans.length) {
+      box.innerHTML = `<p class="muted" style="font-size:12px;">暂无包含 PLANS.md 的已登记项目</p>`;
+      return;
+    }
+    box.innerHTML = state.projectPlans
+      .map((item) => {
+        const st = item.status || {};
+        const rt = item.conversation_id ? state.activeConversations[item.conversation_id] : null;
+        const latestRun = item.conversation_id ? state.latestRunByConv.get(item.conversation_id) : null;
+        const isPlanRunning = Boolean(rt && rt.active && rt.kind === "plan_run");
+        const isChatBusy = Boolean(rt && rt.active && rt.kind !== "plan_run");
+        const isActive = state.linkedPlansMdPath === item.plans_md;
+        let badgeCls = "badge-empty";
+        let badgeLabel = "暂无阶段";
+        let subLine = "未设置激活阶段";
+        if (st.state === "ready") {
+          badgeCls = "badge-completed";
+          badgeLabel = `${st.unit_count} 单元`;
+          subLine = st.phase || "进行中";
+        } else if (st.state === "error") {
+          badgeCls = "badge-failed";
+          badgeLabel = "格式错误";
+          subLine = st.error || "解析失败";
+        } else if (st.state === "missing") {
+          badgeCls = "badge-failed";
+          badgeLabel = "缺失";
+          subLine = "文件不存在";
+        }
+        let runtimeBadge = "";
+        if (isPlanRunning) {
+          const unitLabel = rt.unit_id != null ? ` #${esc(rt.unit_id)}` : "";
+          runtimeBadge = `<span class="badge badge-running">执行中${unitLabel}</span>`;
+        } else if (isChatBusy) {
+          runtimeBadge = `<span class="badge badge-running">对话中</span>`;
+        } else if (latestRun && latestRun.status === "paused") {
+          runtimeBadge = `<span class="badge badge-paused">已暂停</span>`;
+        } else if (latestRun && latestRun.status === "failed") {
+          runtimeBadge = `<span class="badge badge-failed">异常</span>`;
+        } else if (latestRun && latestRun.status === "interrupted") {
+          runtimeBadge = `<span class="badge badge-interrupted">已中断</span>`;
+        }
+        return `
+          <div class="list-item project-plan-item ${isActive ? "active" : ""} ${isPlanRunning ? "item-running" : ""}" data-plans-md="${esc(item.plans_md)}">
+            <div style="min-width:0; flex:1;">
+              <div class="row" style="gap:6px;">
+                ${isPlanRunning || isChatBusy ? `<span class="status-dot busy"></span>` : ""}
+                ${item.group ? `<span class="badge badge-unknown">${esc(item.group)}</span>` : ""}
+                <strong style="font-size:13px; word-break:break-word;">${esc(item.name)}</strong>
+              </div>
+              <div class="muted" style="font-size:11px; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(subLine)}">${esc(subLine)}</div>
+            </div>
+            <div class="row" style="gap:4px; flex-wrap:wrap; justify-content:flex-end;">
+              ${runtimeBadge}
+              <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    box.querySelectorAll(".project-plan-item[data-plans-md]").forEach((el) => {
+      el.onclick = () => openProjectPlan(el.dataset.plansMd).catch((err) => ctx.toast(err.message, "err"));
+    });
+  }
+
+  function renderBuiltinListOnly() {
+    const box = container.querySelector("#studio-builtin-list");
+    if (!box) return;
+    box.innerHTML = state.plans
+      .map((p) => {
+        const isRunning = state.runningPlanNames.has(p.name);
+        return `
+        <div class="list-item ${!state.emptyProjectContext && state.activeSource.kind === "builtin" && state.activeSource.name === p.name ? "active" : ""} ${isRunning ? "item-running" : ""}" data-name="${esc(p.name)}">
+          <div style="min-width:0; flex:1;">
+            <div class="row" style="gap:6px;">
+              ${isRunning ? `<span class="status-dot busy"></span>` : ""}
+              <div class="mono" style="font-size:13px; word-break:break-all;">${esc(p.name)}</div>
+            </div>
+            <div class="muted">${p.unit_count} 单元 · ${p.valid ? "合法" : "格式异常"}</div>
+          </div>
+          <div class="row" style="gap:4px; align-items:center;">
+            ${isRunning ? `<span class="badge badge-running">执行中</span>` : ""}
+            <button class="btn btn-sm btn-ghost del-plan" data-name="${esc(p.name)}" type="button">删</button>
+          </div>
+        </div>
+      `;
+      })
+      .join("") || `<p class="muted">runtime/plans/ 暂无计划文件</p>`;
+
+    box.querySelectorAll(".list-item[data-name]").forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest(".del-plan")) return;
+        openBuiltin(el.dataset.name).catch((err) => ctx.toast(err.message, "err"));
+      };
+    });
+    box.querySelectorAll(".del-plan").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await apiFetch(`/api/plans/${encodeURIComponent(btn.dataset.name)}`, { method: "DELETE" });
+          await loadBuiltinList({ quiet: true });
+          renderBuiltinListOnly();
+          ctx.toast(`已删除 ${btn.dataset.name}`, "ok");
+        } catch (err) {
+          ctx.toast(err.message, "err");
+        }
+      };
+    });
+  }
+
+  async function loadBuiltinList({ quiet = false } = {}) {
     const data = await apiFetch("/api/plans");
     state.plans = data.items || [];
-    render();
+    if (quiet) {
+      renderBuiltinListOnly();
+    } else {
+      render();
+    }
+  }
+
+  async function loadProjectPlans({ quiet = false } = {}) {
+    try {
+      const data = await apiFetch("/api/plans/projects");
+      state.projectPlans = data.items || [];
+      state.projectPlansError = data.error || null;
+    } catch (err) {
+      state.projectPlans = [];
+      state.projectPlansError = err.message || "请求失败";
+    }
+    if (quiet) {
+      renderProjectListOnly();
+    } else {
+      render();
+    }
+    return state.projectPlans;
   }
 
   async function loadTemplates() {
@@ -67,6 +271,7 @@ export function createPlanStudio(container, ctx) {
   }
 
   async function openBuiltin(name) {
+    clearProjectLink();
     const res = await apiFetch(`/api/plans/load?name=${encodeURIComponent(name)}`);
     state.activeSource = { kind: "builtin", name: res.name, path: res.path };
     state.plan = res.raw && Array.isArray(res.raw.units) ? res.raw : emptyPlan();
@@ -78,6 +283,7 @@ export function createPlanStudio(container, ctx) {
   }
 
   async function openExternalPath(absPath) {
+    clearProjectLink();
     const res = await apiFetch(`/api/plans/load?path=${encodeURIComponent(absPath)}`);
     state.activeSource = { kind: "path", name: res.name, path: res.path };
     state.plan = res.raw && Array.isArray(res.raw.units) ? res.raw : emptyPlan();
@@ -87,6 +293,448 @@ export function createPlanStudio(container, ctx) {
     await validateCurrent();
     render();
     ctx.toast(`已加载：${res.path}`, "ok");
+  }
+
+  async function openProjectPlan(plansMdPath, { phase = null, silent = false } = {}) {
+    cancelPendingAutoSync();
+    if (!state.projectPlans.length) {
+      await loadProjectPlans({ quiet: true });
+    }
+    const proj = state.projectPlans.find((p) => p.plans_md === plansMdPath) || null;
+    if (proj && proj.status && proj.status.state !== "ready") {
+      state.emptyProjectContext = proj;
+      state.linkedPlansMdPath = proj.plans_md;
+      state.linkedProjectName = proj.name;
+      state.linkedConvId = proj.conversation_id;
+      state.linkedPhase = null;
+      state.linkedBaseSha256 = proj.status.sha256 || null;
+      state.dirty = false;
+      state.syncState = "idle";
+      state.syncMessage = "";
+      state.conflictDiff = "";
+      state.conflictDiskSha256 = null;
+      render();
+      return;
+    }
+
+    try {
+      const res = await apiFetch("/api/plans/import-md", {
+        method: "POST",
+        body: { plans_md_path: plansMdPath, phase },
+      });
+      const parts = plansMdPath.split("/").filter(Boolean);
+      const fallbackName = parts.length >= 2 ? parts[parts.length - 2] : "plan";
+      const projName = proj?.name || fallbackName;
+      const jsonFileName = `${projName}.json`;
+      const existingBuiltin = state.plans.find((p) => p.name === jsonFileName);
+
+      state.emptyProjectContext = null;
+      state.linkedPlansMdPath = res.plans_md_path;
+      state.linkedPhase = res.phase;
+      state.linkedProjectName = projName;
+      state.linkedConvId = proj?.conversation_id || null;
+      state.linkedBaseSha256 = res.sha256 || proj?.status?.sha256 || null;
+      state.activeSource = existingBuiltin
+        ? { kind: "builtin", name: existingBuiltin.name, path: existingBuiltin.path }
+        : { kind: "new", name: jsonFileName, path: null };
+      state.plan = res.raw;
+      state.breakpoints = new Set(res.suggested_breakpoints || []);
+      state.selectedIdx = Math.min(state.selectedIdx, Math.max(0, (res.raw.units || []).length - 1));
+      state.dirty = false;
+      state.syncState = "synced";
+      state.lastSyncedAt = new Date().toTimeString().slice(0, 8);
+      state.syncMessage = `已与 PLANS.md 同步 (${state.lastSyncedAt})`;
+      state.conflictDiff = "";
+      state.conflictDiskSha256 = null;
+
+      if (proj) {
+        proj.status = {
+          ...(proj.status || {}),
+          exists: true,
+          state: "ready",
+          sha256: state.linkedBaseSha256,
+          phase: res.phase,
+          unit_count: res.unit_count,
+          error: null,
+        };
+      }
+
+      syncRawText();
+      await validateCurrent();
+      render();
+      if (!silent) {
+        ctx.toast(`已加载「${res.phase}」（${res.unit_count} 单元）`, "ok");
+      }
+    } catch (err) {
+      if (proj) {
+        state.emptyProjectContext = {
+          ...proj,
+          status: { ...(proj.status || {}), state: "error", error: err.message },
+        };
+        state.linkedPlansMdPath = proj.plans_md;
+        state.linkedProjectName = proj.name;
+        state.linkedConvId = proj.conversation_id;
+        state.dirty = false;
+        render();
+      } else {
+        ctx.toast(err.message, "err");
+      }
+    }
+  }
+
+  function renderSyncStatus() {
+    const bar = container.querySelector("#studio-sync-bar");
+    if (!bar) return;
+    if (!state.linkedPlansMdPath || state.emptyProjectContext) {
+      bar.innerHTML = "";
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    let pillCls = "sync-pill-ok";
+    if (state.syncState === "pending" || state.syncState === "syncing") pillCls = "sync-pill-pending";
+    else if (state.syncState === "invalid") pillCls = "sync-pill-warn";
+    else if (state.syncState === "conflict" || state.syncState === "error") pillCls = "sync-pill-err";
+
+    const label = state.syncMessage || (state.dirty ? "有未同步修改" : "已与 PLANS.md 同步");
+    bar.innerHTML = `
+      <span class="sync-pill ${pillCls}">${esc(label)}</span>
+      <label class="row muted" style="gap:5px; font-size:12px; cursor:pointer;">
+        <input id="chk-auto-sync" type="checkbox" ${state.autoSyncEnabled ? "checked" : ""} />
+        自动回写 PLANS.md (1.5s)
+      </label>
+      <button id="btn-sync-now" class="btn btn-sm" type="button" ${!state.validation.valid || state.syncInFlight ? "disabled" : ""}>立即同步</button>
+    `;
+    const chk = bar.querySelector("#chk-auto-sync");
+    chk.onchange = (e) => {
+      state.autoSyncEnabled = e.target.checked;
+      if (!state.autoSyncEnabled) {
+        cancelPendingAutoSync();
+        state.syncMessage = state.dirty ? "已关闭自动回写（本地未回写）" : "已关闭自动回写";
+        renderSyncStatus();
+      } else if (state.dirty && state.validation.valid && state.syncState !== "conflict") {
+        cancelPendingAutoSync();
+        state.syncState = "pending";
+        state.syncMessage = "校验通过，1.5s 后自动静默回写...";
+        renderSyncStatus();
+        state.debounceTimer = setTimeout(() => {
+          state.debounceTimer = null;
+          performAutoSync();
+        }, 1500);
+      }
+    };
+    const nowBtn = bar.querySelector("#btn-sync-now");
+    nowBtn.onclick = () => performAutoSync({ immediate: true });
+  }
+
+  function renderConflictBanner() {
+    const banner = container.querySelector("#studio-conflict-banner");
+    if (!banner) return;
+    if (state.syncState !== "conflict" || !state.linkedPlansMdPath) {
+      banner.innerHTML = "";
+      banner.classList.add("hidden");
+      return;
+    }
+    banner.classList.remove("hidden");
+    banner.innerHTML = `
+      <div class="row" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+        <strong>检测到磁盘 PLANS.md 已被项目线程或外部编辑器修改，自动回写已暂停</strong>
+        <div class="row" style="gap:6px;">
+          <button id="btn-conflict-reload" class="btn btn-sm btn-primary" type="button">加载磁盘新版</button>
+          ${state.conflictDiff ? `<button id="btn-conflict-diff" class="btn btn-sm" type="button">查看 Diff</button>` : ""}
+          <button id="btn-conflict-force" class="btn btn-sm btn-danger" type="button">强制覆盖磁盘</button>
+        </div>
+      </div>
+    `;
+    banner.querySelector("#btn-conflict-reload").onclick = () => {
+      openProjectPlan(state.linkedPlansMdPath, { phase: state.linkedPhase, silent: false });
+    };
+    const diffBtn = banner.querySelector("#btn-conflict-diff");
+    if (diffBtn) {
+      diffBtn.onclick = () => {
+        ctx.openModal("PLANS.md 冲突差异预览", `<pre class="code-block" style="max-height:420px;">${esc(state.conflictDiff)}</pre>`);
+      };
+    }
+    banner.querySelector("#btn-conflict-force").onclick = () => {
+      performAutoSync({ force: true, immediate: true });
+    };
+  }
+
+  async function performAutoSync({ force = false, immediate = false } = {}) {
+    if (!state.linkedPlansMdPath || state.emptyProjectContext || !state.validation.valid) return;
+    if (state.syncInFlight) {
+      state.resyncAfterInFlight = true;
+      return;
+    }
+
+    const snapshotPlan = JSON.parse(JSON.stringify(state.plan));
+    const snapshotStr = JSON.stringify(snapshotPlan);
+    const targetPath = state.linkedPlansMdPath;
+    const targetPhase = state.linkedPhase;
+    const saveName = state.linkedProjectName
+      ? `${state.linkedProjectName}.json`
+      : (state.activeSource.kind === "builtin" ? state.activeSource.name : null);
+
+    state.syncInFlight = true;
+    state.syncState = "syncing";
+    state.syncMessage = "正在静默回写 PLANS.md...";
+    renderSyncStatus();
+
+    try {
+      const res = await apiFetch("/api/plans/sync-md", {
+        method: "POST",
+        body: {
+          plans_md_path: targetPath,
+          phase: targetPhase,
+          raw: snapshotPlan,
+          dry_run: false,
+          expected_sha256: force ? null : state.linkedBaseSha256,
+          force,
+          save_plan_name: saveName,
+        },
+      });
+
+      state.linkedBaseSha256 = res.new_sha256 || state.linkedBaseSha256;
+      state.linkedPhase = res.phase;
+
+      const proj = state.projectPlans.find((p) => p.plans_md === targetPath);
+      if (proj && proj.status) {
+        proj.status.sha256 = state.linkedBaseSha256;
+        proj.status.phase = res.phase;
+        proj.status.unit_count = res.unit_count;
+      }
+
+      if (res.saved_plan) {
+        state.activeSource = {
+          kind: res.saved_plan.source_kind,
+          name: res.saved_plan.name,
+          path: res.saved_plan.path,
+        };
+        await loadBuiltinList({ quiet: true });
+        const pathLabel = container.querySelector("#studio-source-path");
+        if (pathLabel) pathLabel.textContent = res.saved_plan.path;
+      }
+
+      if (JSON.stringify(state.plan) === snapshotStr) {
+        state.dirty = false;
+        state.lastSyncedAt = new Date().toTimeString().slice(0, 8);
+        state.syncState = "synced";
+        state.syncMessage = `已自动同步至 PLANS.md (${state.lastSyncedAt})`;
+        state.conflictDiff = "";
+        state.conflictDiskSha256 = null;
+      }
+      renderSyncStatus();
+      renderConflictBanner();
+      renderProjectListOnly();
+      if (immediate) {
+        ctx.toast("已立即同步至 PLANS.md", "ok");
+      }
+    } catch (err) {
+      if (err.status === 409 && err.data && err.data.code === "plans_md_conflict") {
+        state.syncState = "conflict";
+        state.syncMessage = "冲突：磁盘 PLANS.md 已被外部修改，已暂停自动回写";
+        state.conflictDiff = err.data.diff || "";
+        state.conflictDiskSha256 = err.data.current_sha256 || null;
+        renderSyncStatus();
+        renderConflictBanner();
+        ctx.toast("检测到 PLANS.md 已被外部修改，已阻止覆盖", "err");
+      } else {
+        state.syncState = "error";
+        state.syncMessage = `回写失败：${err.message}`;
+        renderSyncStatus();
+        ctx.toast(`自动回写失败：${err.message}`, "err");
+      }
+    } finally {
+      state.syncInFlight = false;
+      if (state.resyncAfterInFlight && state.syncState !== "conflict") {
+        state.resyncAfterInFlight = false;
+        if (state.validation.valid && state.autoSyncEnabled) {
+          cancelPendingAutoSync();
+          state.debounceTimer = setTimeout(() => {
+            state.debounceTimer = null;
+            performAutoSync();
+          }, 1500);
+        }
+      }
+    }
+  }
+
+  async function handlePlanMutated({ rerender = "cards" } = {}) {
+    syncRawText();
+    cancelPendingAutoSync();
+    if (state.linkedPlansMdPath && !state.emptyProjectContext) {
+      state.dirty = true;
+      if (state.syncState !== "conflict") {
+        state.syncState = "pending";
+        state.syncMessage = "校验中...";
+      }
+    }
+
+    const isLatest = await validateCurrent();
+    if (!isLatest) return;
+
+    if (rerender === "all") {
+      render();
+    } else {
+      renderCardsOnly();
+      renderSyncStatus();
+    }
+
+    if (state.linkedPlansMdPath && !state.emptyProjectContext && state.autoSyncEnabled) {
+      if (!state.validation.valid) {
+        state.syncState = "invalid";
+        state.syncMessage = "校验未通过（暂不回写 PLANS.md）";
+        renderSyncStatus();
+      } else if (state.syncState !== "conflict") {
+        state.syncState = "pending";
+        state.syncMessage = "校验通过，1.5s 后自动静默回写...";
+        renderSyncStatus();
+        state.debounceTimer = setTimeout(() => {
+          state.debounceTimer = null;
+          performAutoSync();
+        }, 1500);
+      }
+    }
+  }
+
+  async function loadActiveExecutionState() {
+    const [threadsData, runsData] = await Promise.all([
+      apiFetch("/api/threads").catch(() => null),
+      apiFetch("/api/runs").catch(() => null),
+    ]);
+    if (threadsData) {
+      state.activeConversations = threadsData.active_conversations || {};
+      const nextNames = new Set();
+      for (const th of threadsData.threads || []) {
+        const rt = state.activeConversations[th.conversation_id];
+        if (rt && rt.active && rt.kind === "plan_run" && th.name) {
+          nextNames.add(`${th.name}.json`);
+        }
+      }
+      state.runningPlanNames = nextNames;
+      if (state.linkedPlansMdPath && !state.linkedConvId) {
+        const matched = (threadsData.threads || []).find((th) => th.plans_md === state.linkedPlansMdPath);
+        if (matched) state.linkedConvId = matched.conversation_id;
+      }
+    }
+    if (runsData && Array.isArray(runsData.items)) {
+      const latestMap = new Map();
+      for (const r of runsData.items) {
+        if (r.conversation_id && !latestMap.has(r.conversation_id)) {
+          latestMap.set(r.conversation_id, r);
+        }
+      }
+      state.latestRunByConv = latestMap;
+    }
+  }
+
+  function getLinkedActiveRun() {
+    let convId = state.linkedConvId;
+    if (!convId && state.linkedPlansMdPath) {
+      const p = state.projectPlans.find((x) => x.plans_md === state.linkedPlansMdPath);
+      if (p) convId = p.conversation_id;
+    }
+    if (!convId && state.activeSource.kind === "builtin" && state.activeSource.name) {
+      const p = state.projectPlans.find((x) => `${x.name}.json` === state.activeSource.name);
+      if (p) convId = p.conversation_id;
+    }
+    if (!convId) return null;
+    const rt = state.activeConversations[convId];
+    return rt && rt.active && rt.kind === "plan_run" ? rt : null;
+  }
+
+  function renderRunningBanner() {
+    const box = container.querySelector("#studio-running-banner");
+    if (!box) return;
+    const activeRun = getLinkedActiveRun();
+    if (!activeRun) {
+      box.innerHTML = "";
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    const unitInfo = activeRun.unit_id != null
+      ? `正在执行 Unit #${esc(activeRun.unit_id)}${activeRun.caption ? ` · ${esc(activeRun.caption)}` : ""}`
+      : "后台启动中...";
+    box.innerHTML = `
+      <div class="row" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+        <div class="row" style="gap:8px; min-width:0;">
+          <span class="status-dot busy"></span>
+          <strong>该计划正在执行中</strong>
+          <span class="badge badge-running">${unitInfo}</span>
+          <span class="muted mono" style="font-size:11px;">${esc(activeRun.id)}</span>
+        </div>
+        <div class="row" style="gap:6px;">
+          <button id="btn-studio-jump-monitor" class="btn btn-sm btn-primary" type="button">查看任务控制台</button>
+          <button id="btn-studio-jump-chat" class="btn btn-sm" type="button">去对话工作台观战</button>
+        </div>
+      </div>
+    `;
+    box.querySelector("#btn-studio-jump-monitor").onclick = () => {
+      if (activeRun.id) ctx.openRunInMonitor(activeRun.id);
+    };
+    box.querySelector("#btn-studio-jump-chat").onclick = () => {
+      if (activeRun.conversation_id) ctx.openConversationInChat(activeRun.conversation_id);
+    };
+  }
+
+  async function pollProjectPlans() {
+    if (!state.isVisible) return;
+    const prevRun = getLinkedActiveRun();
+    const prevKey = prevRun ? `${prevRun.id}:${prevRun.unit_id}` : "";
+    await Promise.all([loadProjectPlans({ quiet: true }), loadActiveExecutionState()]);
+    renderProjectListOnly();
+    renderBuiltinListOnly();
+    renderRunningBanner();
+    const nextRun = getLinkedActiveRun();
+    const nextKey = nextRun ? `${nextRun.id}:${nextRun.unit_id}` : "";
+    if (nextKey !== prevKey && !state.emptyProjectContext) {
+      renderCardsOnly();
+    }
+
+    if (!state.linkedPlansMdPath) return;
+    const cur = state.projectPlans.find((p) => p.plans_md === state.linkedPlansMdPath);
+    if (!cur || !cur.status) return;
+
+    if (state.emptyProjectContext && cur.status.state === "ready") {
+      await openProjectPlan(cur.plans_md, { silent: true });
+      ctx.toast(`检测到 ${cur.name} 的 PLANS.md 已生成计划，已自动加载`, "ok");
+      return;
+    }
+
+    if (
+      !state.emptyProjectContext &&
+      state.linkedBaseSha256 &&
+      cur.status.sha256 &&
+      cur.status.sha256 !== state.linkedBaseSha256 &&
+      !state.syncInFlight
+    ) {
+      if (!state.dirty) {
+        await openProjectPlan(cur.plans_md, { phase: state.linkedPhase, silent: true });
+        ctx.toast(`检测到 ${cur.name} 的 PLANS.md 已更新，已自动刷新`, "ok");
+      } else if (state.syncState !== "conflict") {
+        cancelPendingAutoSync();
+        state.syncState = "conflict";
+        state.conflictDiskSha256 = cur.status.sha256;
+        state.syncMessage = "冲突：磁盘 PLANS.md 已被外部修改，已暂停自动回写";
+        renderSyncStatus();
+        renderConflictBanner();
+      }
+    }
+  }
+
+  function startPolling() {
+    stopPolling();
+    state.pollTimer = setInterval(() => {
+      pollProjectPlans().catch(() => {});
+    }, 3000);
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
   }
 
   async function saveToTarget(target) {
@@ -320,7 +968,7 @@ export function createPlanStudio(container, ctx) {
       state.linkedPlansMdPath = presetPath.trim();
     }
     const regThreads = (await fetchRegisteredThreads()).filter((t) => Boolean(t.plans_md));
-    const currentMd = state.linkedPlansMdPath || "/home/lrk/remote-agy/templates/project/PLANS.md";
+    const currentMd = state.linkedPlansMdPath || (regThreads[0]?.plans_md || "");
     const threadOpts = regThreads
       .map((t) => {
         const prefix = t.group ? `[${t.group}] ` : "";
@@ -341,8 +989,8 @@ export function createPlanStudio(container, ctx) {
         </label>
         ` : ""}
         <label class="field-label">
-          PLANS.md 绝对路径（例如 /home/lrk/remote-agy/projects/.../PLANS.md）
-          <input id="import-md-path" class="input mono" type="text" required value="${esc(currentMd)}" />
+          PLANS.md 绝对路径（例如 /path/to/project/PLANS.md）
+          <input id="import-md-path" class="input mono" type="text" required value="${esc(currentMd)}" placeholder="/path/to/project/PLANS.md" />
         </label>
         <label class="field-label">
           阶段标题（单阶段或仅一个进行中阶段可留空）
@@ -371,9 +1019,20 @@ export function createPlanStudio(container, ctx) {
         });
         const parts = plansMdPath.split("/").filter(Boolean);
         const parentName = parts.length >= 2 ? parts[parts.length - 2] : "plan";
-        state.activeSource = { kind: "new", name: `${parentName}.json`, path: null };
+        const matched = state.projectPlans.find((p) => p.plans_md === res.plans_md_path) || null;
+        state.emptyProjectContext = null;
+        state.activeSource = { kind: "new", name: `${matched?.name || parentName}.json`, path: null };
         state.linkedPlansMdPath = res.plans_md_path;
         state.linkedPhase = res.phase;
+        state.linkedProjectName = matched?.name || parentName;
+        state.linkedConvId = matched?.conversation_id || null;
+        state.linkedBaseSha256 = res.sha256 || null;
+        state.dirty = false;
+        state.syncState = "synced";
+        state.lastSyncedAt = new Date().toTimeString().slice(0, 8);
+        state.syncMessage = `已与 PLANS.md 同步 (${state.lastSyncedAt})`;
+        state.conflictDiff = "";
+        state.conflictDiskSha256 = null;
         state.plan = res.raw;
         state.breakpoints = new Set(res.suggested_breakpoints || []);
         state.selectedIdx = 0;
@@ -402,7 +1061,7 @@ export function createPlanStudio(container, ctx) {
       apiFetch("/api/agy/conversations").catch(() => ({ items: [] })),
     ]);
 
-    const defaultMd = state.linkedPlansMdPath || "/home/lrk/remote-agy/projects/CL/Qwen3VL-LoRA-FT/PLANS.md";
+    const defaultMd = state.linkedPlansMdPath || (regThreads.find((t) => Boolean(t.plans_md))?.plans_md || "");
     const matchedThread = regThreads.find((t) => t.plans_md === defaultMd) || null;
     const defaultProj = matchedThread?.cwd || (defaultMd.includes("/") ? defaultMd.slice(0, defaultMd.lastIndexOf("/")) : "");
 
@@ -542,6 +1201,12 @@ export function createPlanStudio(container, ctx) {
         });
         state.linkedPlansMdPath = res.plans_md_path;
         state.linkedPhase = res.phase;
+        state.linkedBaseSha256 = res.new_sha256 || state.linkedBaseSha256;
+        state.dirty = false;
+        state.syncState = "synced";
+        state.lastSyncedAt = new Date().toTimeString().slice(0, 8);
+        state.syncMessage = `已自动同步至 PLANS.md (${state.lastSyncedAt})`;
+        state.conflictDiff = "";
         render();
         showOutput(
           `已回写 ${res.plans_md_path}（阶段「${res.phase}」，${res.changed ? "已更新" : "内容无变化"}）`,
@@ -619,9 +1284,7 @@ export function createPlanStudio(container, ctx) {
           if (!parsed || !Array.isArray(parsed.units)) throw new Error("顶层必须包含 units 数组");
           state.plan = parsed;
           state.selectedIdx = Math.min(state.selectedIdx, Math.max(0, state.plan.units.length - 1));
-          syncRawText();
-          await validateCurrent();
-          render();
+          await handlePlanMutated({ rerender: "all" });
           ctx.toast("已同步到可视化卡片", "ok");
         } catch (err) {
           ctx.toast(err.message, "err");
@@ -645,6 +1308,7 @@ export function createPlanStudio(container, ctx) {
       return;
     }
     const isPrompt = u.prompt !== null && u.prompt !== undefined;
+    const tplTag = !isPrompt ? detectCommitPlaceholder(u.script) : null;
     const tplOpts = state.templates.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join("");
 
     detail.innerHTML = `
@@ -689,6 +1353,7 @@ export function createPlanStudio(container, ctx) {
             <button id="btn-insert-tpl" class="btn btn-sm" type="button">插入</button>
           </div>` : ""}
         </div>
+        ${tplTag ? `<div class="alert alert-ok" style="font-size:12px;">执行时自动渲染 <code>${esc(tplTag)}</code> 并附带 scope/分支/note 发送给 agy 直接提交（仅需草拟时在 note 写明「仅草拟不执行」）。</div>` : ""}
 
         <label class="field-label">
           ${isPrompt ? "prompt（发送给 agy 的完整文本，绝不注入追踪标记）" : "script（完整 Bash 命令行）"}
@@ -703,9 +1368,7 @@ export function createPlanStudio(container, ctx) {
     `;
 
     const commitField = async () => {
-      syncRawText();
-      await validateCurrent();
-      renderCardsOnly();
+      await handlePlanMutated({ rerender: "cards" });
     };
 
     detail.querySelector("#f-id").onchange = async (e) => {
@@ -752,9 +1415,7 @@ export function createPlanStudio(container, ctx) {
           u.script = u.prompt || "echo ok";
           u.prompt = null;
         }
-        syncRawText();
-        await validateCurrent();
-        render();
+        await handlePlanMutated({ rerender: "all" });
       };
     });
     const insBtn = detail.querySelector("#btn-insert-tpl");
@@ -778,16 +1439,28 @@ export function createPlanStudio(container, ctx) {
   function renderCardsOnly() {
     const listEl = container.querySelector("#studio-cards");
     if (!listEl) return;
+    const activeRun = getLinkedActiveRun();
+    const runningUnitId = activeRun && activeRun.unit_id != null ? Number(activeRun.unit_id) : null;
+    state.lastRenderedRunningUnitId = runningUnitId;
+
     listEl.innerHTML = state.plan.units
       .map((u, idx) => {
         const isPrompt = u.prompt !== null && u.prompt !== undefined;
+        const tplTag = !isPrompt ? detectCommitPlaceholder(u.script) : null;
         const bp = state.breakpoints.has(u.id);
+        const isUnitRunning = runningUnitId !== null && Number(u.id) === runningUnitId;
+        const typeBadge = isPrompt
+          ? `<span class="badge badge-prompt">prompt</span>`
+          : tplTag
+            ? `<span class="badge badge-tpl">模板→agy · ${esc(tplTag)}</span>`
+            : `<span class="badge badge-script">script</span>`;
         return `
-          <div class="unit-card ${idx === state.selectedIdx ? "active" : ""}" draggable="true" data-idx="${idx}">
+          <div class="unit-card ${idx === state.selectedIdx ? "active" : ""} ${isUnitRunning ? "unit-running" : ""}" draggable="true" data-idx="${idx}">
             <div class="row" style="justify-content:space-between;">
               <div class="row">
                 <span class="mono">#${esc(u.id)}</span>
-                <span class="badge ${isPrompt ? "badge-prompt" : "badge-script"}">${isPrompt ? "prompt" : "script"}</span>
+                ${typeBadge}
+                ${isUnitRunning ? `<span class="badge badge-running"><span class="status-dot busy" style="margin-right:4px;"></span>执行中</span>` : ""}
                 ${u.scope ? `<span class="badge badge-pending">${esc(u.scope)}</span>` : ""}
               </div>
               <label class="row" style="font-size:12px;" data-stop="1">
@@ -828,9 +1501,7 @@ export function createPlanStudio(container, ctx) {
         state.plan.units.splice(idx, 0, moved);
         state.selectedIdx = idx;
         state.dragIdx = null;
-        syncRawText();
-        await validateCurrent();
-        render();
+        await handlePlanMutated({ rerender: "all" });
       };
     });
 
@@ -850,9 +1521,7 @@ export function createPlanStudio(container, ctx) {
         state.plan.units[idx] = state.plan.units[target];
         state.plan.units[target] = tmp;
         state.selectedIdx = target;
-        syncRawText();
-        await validateCurrent();
-        render();
+        await handlePlanMutated({ rerender: "all" });
       };
     });
     listEl.querySelectorAll(".btn-dup").forEach((b) => {
@@ -862,9 +1531,7 @@ export function createPlanStudio(container, ctx) {
         const clone = { ...state.plan.units[idx], id: maxId + 1 };
         state.plan.units.splice(idx + 1, 0, clone);
         state.selectedIdx = idx + 1;
-        syncRawText();
-        await validateCurrent();
-        render();
+        await handlePlanMutated({ rerender: "all" });
       };
     });
     listEl.querySelectorAll(".btn-del").forEach((b) => {
@@ -874,52 +1541,66 @@ export function createPlanStudio(container, ctx) {
         const removed = state.plan.units.splice(idx, 1)[0];
         state.breakpoints.delete(removed.id);
         state.selectedIdx = Math.min(state.selectedIdx, state.plan.units.length - 1);
-        syncRawText();
-        await validateCurrent();
-        render();
+        await handlePlanMutated({ rerender: "all" });
       };
     });
   }
 
   function render() {
-    const planItems = state.plans
-      .map((p) => `
-        <div class="list-item ${state.activeSource.kind === "builtin" && state.activeSource.name === p.name ? "active" : ""}" data-name="${esc(p.name)}">
+    const ep = state.emptyProjectContext;
+    const epStatus = ep?.status || {};
+    const centerBody = ep
+      ? `
+        <div class="empty-plan-box stack">
           <div>
-            <div class="mono" style="font-size:13px;">${esc(p.name)}</div>
-            <div class="muted">${p.unit_count} 单元 · ${p.valid ? "合法" : "格式异常"}</div>
+            <h3>${esc(ep.name)} · ${epStatus.state === "error" ? "PLANS.md 格式异常" : epStatus.state === "missing" ? "缺少 PLANS.md" : "暂无激活阶段"}</h3>
+            <p class="muted mono" style="margin-top:4px; word-break:break-all;">${esc(ep.plans_md)}</p>
           </div>
-          <button class="btn btn-sm btn-ghost del-plan" data-name="${esc(p.name)}" type="button">删</button>
+          ${epStatus.error ? `<div class="alert alert-err">${esc(epStatus.error)}</div>` : `<div class="muted">当前项目 PLANS.md 尚无 <code>## 阶段：...</code> 与 <code>#### Unit</code> 执行单元。你可以到「对话工作台」让项目线程按 <code>plan-authoring</code> 规范生成计划，系统每 3 秒自动检测并在就绪后刷新展示。</div>`}
+          <div class="row" style="flex-wrap:wrap; gap:8px;">
+            ${ep.conversation_id ? `<button id="btn-empty-go-chat" class="btn btn-primary" type="button">去对话工作台起草 / 修复</button>` : ""}
+            <button id="btn-empty-recheck" class="btn" type="button">重新检测</button>
+          </div>
         </div>
-      `)
-      .join("") || `<p class="muted">runtime/plans/ 暂无计划文件</p>`;
+      `
+      : `
+        <div id="studio-running-banner" class="studio-running-banner hidden"></div>
+        <div id="studio-sync-bar" class="sync-bar hidden"></div>
+        <div id="studio-conflict-banner" class="conflict-banner hidden"></div>
+        <div id="studio-validation"></div>
+        <div id="studio-cards" class="stack"></div>
+      `;
 
     container.innerHTML = `
       <div class="grid-3">
         <div class="panel">
           <div class="panel-header">
-            <h2>计划文件</h2>
+            <h2>项目与计划</h2>
             <div class="row">
               <button id="btn-new-plan" class="btn btn-sm" type="button">+ 新建</button>
               <button id="btn-open-path" class="btn btn-sm" type="button">打开路径</button>
-              <button id="btn-import-md" class="btn btn-sm" type="button">导入 PLANS.md</button>
+              <button id="btn-import-md" class="btn btn-sm" type="button">导入 MD</button>
             </div>
           </div>
-          <div class="panel-body stack">${planItems}</div>
+          <div class="panel-body stack">
+            <div id="studio-projects-heading" class="section-divider-label">项目 PLANS.md（自动双向同步）</div>
+            <div id="studio-project-list" class="stack"></div>
+            <div class="section-divider-label" style="margin-top:8px;">内置 JSON 计划 (runtime/plans/)</div>
+            <div id="studio-builtin-list" class="stack"></div>
+          </div>
         </div>
 
         <div class="panel">
           <div class="panel-header">
-            <div>
+            <div style="min-width:0;">
               <h2>步骤卡片列表</h2>
-              <p class="muted mono">${esc(state.activeSource.path || "未保存的新建计划")}</p>
-              ${state.linkedPlansMdPath ? `<p class="muted mono" style="font-size:11px;">关联 PLANS.md: ${esc(state.linkedPlansMdPath)}${state.linkedPhase ? ` (${esc(state.linkedPhase)})` : ""}</p>` : ""}
+              <p id="studio-source-path" class="muted mono">${esc(state.activeSource.path || "未保存的新建计划")}</p>
+              ${state.linkedPlansMdPath ? `<p class="muted mono" style="font-size:11px; word-break:break-all;">关联 PLANS.md: ${esc(state.linkedPlansMdPath)}${state.linkedPhase ? ` (${esc(state.linkedPhase)})` : ""}</p>` : ""}
             </div>
-            <button id="btn-add-unit" class="btn btn-sm btn-primary" type="button">+ 添加单元</button>
+            <button id="btn-add-unit" class="btn btn-sm btn-primary" type="button" ${ep ? "disabled" : ""}>+ 添加单元</button>
           </div>
           <div class="panel-body stack">
-            <div id="studio-validation"></div>
-            <div id="studio-cards" class="stack"></div>
+            ${centerBody}
           </div>
         </div>
 
@@ -934,7 +1615,7 @@ export function createPlanStudio(container, ctx) {
               <button id="btn-save-builtin" class="btn btn-sm" type="button">另存内置</button>
               <button id="btn-save-path" class="btn btn-sm" type="button">另存路径</button>
               <button id="btn-sync-md" class="btn btn-sm" type="button">同步 / 评审 PLANS.md</button>
-              <button id="btn-launch-run" class="btn btn-sm btn-success" type="button">以此计划启动 Run</button>
+              <button id="btn-launch-run" class="btn btn-sm btn-success" type="button" ${ep ? "disabled" : ""}>以此计划启动 Run</button>
             </div>
           </div>
           <div id="studio-detail" class="panel-body"></div>
@@ -942,29 +1623,30 @@ export function createPlanStudio(container, ctx) {
       </div>
     `;
 
-    renderValidationBar();
-    renderCardsOnly();
-    renderDetailPane();
+    renderProjectListOnly();
+    renderBuiltinListOnly();
 
-    container.querySelectorAll(".list-item[data-name]").forEach((el) => {
-      el.onclick = (e) => {
-        if (e.target.closest(".del-plan")) return;
-        openBuiltin(el.dataset.name).catch((err) => ctx.toast(err.message, "err"));
+    if (ep) {
+      const goChatBtn = container.querySelector("#btn-empty-go-chat");
+      if (goChatBtn) {
+        goChatBtn.onclick = () => ctx.openConversationInChat(ep.conversation_id);
+      }
+      container.querySelector("#btn-empty-recheck").onclick = async () => {
+        await loadProjectPlans({ quiet: true });
+        await openProjectPlan(ep.plans_md);
       };
-    });
-    container.querySelectorAll(".del-plan").forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          await apiFetch(`/api/plans/${encodeURIComponent(btn.dataset.name)}`, { method: "DELETE" });
-          await loadBuiltinList();
-          ctx.toast(`已删除 ${btn.dataset.name}`, "ok");
-        } catch (err) {
-          ctx.toast(err.message, "err");
-        }
-      };
-    });
+      container.querySelector("#studio-detail").innerHTML = `<p class="muted">等待项目 PLANS.md 就绪后在此编辑执行单元。</p>`;
+    } else {
+      renderRunningBanner();
+      renderSyncStatus();
+      renderConflictBanner();
+      renderValidationBar();
+      renderCardsOnly();
+      renderDetailPane();
+    }
 
     container.querySelector("#btn-new-plan").onclick = async () => {
+      clearProjectLink();
       state.activeSource = { kind: "new", name: "new-plan.json", path: null };
       state.plan = emptyPlan();
       state.breakpoints = new Set();
@@ -979,9 +1661,7 @@ export function createPlanStudio(container, ctx) {
       const maxId = Math.max(0, ...state.plan.units.map((x) => Number(x.id) || 0));
       state.plan.units.push(createDefaultUnit(maxId + 1));
       state.selectedIdx = state.plan.units.length - 1;
-      syncRawText();
-      await validateCurrent();
-      render();
+      await handlePlanMutated({ rerender: "all" });
     };
     container.querySelector("#sub-form").onclick = () => {
       state.editorTab = "form";
@@ -1007,16 +1687,57 @@ export function createPlanStudio(container, ctx) {
     container.querySelector("#btn-launch-run").onclick = openLaunchModal;
   }
 
+  function onGlobalKeyDown(e) {
+    if (!state.isVisible) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (state.linkedPlansMdPath && !state.emptyProjectContext) {
+        cancelPendingAutoSync();
+        performAutoSync({ immediate: true });
+      } else if (state.activeSource.kind === "builtin") {
+        saveToTarget({ name: state.activeSource.name }).catch((err) => ctx.toast(err.message, "err"));
+      } else if (state.activeSource.kind === "path" && state.activeSource.path) {
+        saveToTarget({ path: state.activeSource.path }).catch((err) => ctx.toast(err.message, "err"));
+      } else {
+        openSaveBuiltinModal();
+      }
+    }
+  }
+
+  window.addEventListener("keydown", onGlobalKeyDown);
+
   return {
     async init() {
       syncRawText();
-      await Promise.all([loadBuiltinList(), loadTemplates()]);
+      await Promise.all([
+        loadBuiltinList({ quiet: true }),
+        loadProjectPlans({ quiet: true }),
+        loadActiveExecutionState(),
+        loadTemplates(),
+      ]);
       await validateCurrent();
       render();
     },
-    refresh: loadBuiltinList,
+    async refresh() {
+      await Promise.all([
+        loadBuiltinList({ quiet: true }),
+        loadProjectPlans({ quiet: true }),
+        loadActiveExecutionState(),
+      ]);
+      render();
+    },
+    onActivate() {
+      state.isVisible = true;
+      pollProjectPlans().catch(() => {});
+      startPolling();
+    },
+    onDeactivate() {
+      state.isVisible = false;
+      stopPolling();
+    },
     openImportMd(plansMdPath) {
       openImportMdModal(plansMdPath);
     },
+    openProjectPlan,
   };
 }

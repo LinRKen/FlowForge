@@ -1,15 +1,99 @@
 import { apiFetch, connectConversationStream, esc } from "./api.js";
 
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)(?:$|[?#])/i;
+
+function resolveImageSrc(rawUrl) {
+  const decoded = String(rawUrl || "").replace(/&amp;/g, "&").trim();
+  if (!decoded) return null;
+  if (decoded.startsWith("/api/media?")) return decoded;
+  if (/^https?:\/\/[^\s]+$/i.test(decoded)) return decoded;
+  if (decoded.startsWith("file:///")) {
+    try {
+      const localPath = decodeURIComponent(decoded.slice("file://".length));
+      if (localPath.startsWith("/") && IMAGE_EXT_RE.test(localPath)) {
+        return `/api/media?path=${encodeURIComponent(localPath)}`;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  if (decoded.startsWith("/") && IMAGE_EXT_RE.test(decoded)) {
+    return `/api/media?path=${encodeURIComponent(decoded)}`;
+  }
+  return null;
+}
+
+function parseUserAttachments(rawText) {
+  const src = String(rawText ?? "");
+  const marker = "[用户附图，请使用 read_file 查看]";
+  const idx = src.indexOf(marker);
+  if (idx === -1) {
+    return { cleanText: src, images: [] };
+  }
+  const before = src.slice(0, idx).replace(/\s+$/, "");
+  const tail = src.slice(idx + marker.length);
+  const lines = tail.split(/\r?\n/);
+  const images = [];
+  const remainingLines = [];
+  let collecting = true;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (collecting && !trimmed) continue;
+    const m = trimmed.match(/^-\s+(\/\S+)$/);
+    if (collecting && m && IMAGE_EXT_RE.test(m[1])) {
+      const p = m[1];
+      images.push({
+        path: p,
+        url: `/api/media?path=${encodeURIComponent(p)}`,
+        name: p.split("/").pop() || "image",
+      });
+    } else {
+      collecting = false;
+      remainingLines.push(line);
+    }
+  }
+  const after = remainingLines.join("\n").trim();
+  const cleanText = [before, after].filter(Boolean).join("\n\n");
+  return { cleanText, images };
+}
+
+function renderUserBubbleHtml(rawText) {
+  const { cleanText, images } = parseUserAttachments(rawText);
+  if (!cleanText && images.length === 0) return "";
+  const textHtml = cleanText ? `<pre class="msg-user-pre">${esc(cleanText)}</pre>` : "";
+  const thumbsHtml = images.length
+    ? `<div class="msg-img-grid">${images
+        .map(
+          (img) =>
+            `<img class="msg-thumb chat-zoomable" src="${esc(img.url)}" alt="${esc(img.name)}" data-path="${esc(img.path)}" title="点击放大查看" loading="lazy" />`
+        )
+        .join("")}</div>`
+    : "";
+  return `<div class="msg-bubble msg-user">${textHtml}${thumbsHtml}</div>`;
+}
+
 function renderInlineMarkdown(escapedLine) {
   let out = escapedLine;
   const inlineCodes = [];
+  const imgs = [];
   out = out.replace(/`([^`\n]+)`/g, (_m, code) => {
     const idx = inlineCodes.length;
     inlineCodes.push(`<code>${code}</code>`);
     return `\u0000IC${idx}\u0000`;
   });
+  out = out.replace(/!\[([^\]]*)\]\(([^\s)]+)\)/g, (full, alt, src) => {
+    const resolved = resolveImageSrc(src);
+    if (!resolved) return full;
+    const idx = imgs.length;
+    imgs.push(
+      `<img class="md-img chat-zoomable" src="${esc(resolved)}" alt="${alt}" data-path="${src}" title="点击放大查看" loading="lazy" />`
+    );
+    return `\u0000IM${idx}\u0000`;
+  });
   out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  out = out.replace(/\u0000IM(\d+)\u0000/g, (_m, i) => imgs[Number(i)] || "");
   out = out.replace(/\u0000IC(\d+)\u0000/g, (_m, i) => inlineCodes[Number(i)] || "");
   return out;
 }
@@ -183,6 +267,7 @@ export function createChatWorkbench(container, ctx) {
     selectedConvId: null,
     turns: [],
     localNotices: [],
+    projectPlanSnapshots: new Map(),
     slashCommands: [],
     models: [],
     runtime: { active: false },
@@ -195,6 +280,8 @@ export function createChatWorkbench(container, ctx) {
     model: ctx.meta?.agy?.model || "",
     dangerouslySkipPermissions: Boolean(ctx.meta?.agy?.dangerously_skip_permissions),
     draft: "",
+    pendingAttachments: [],
+    uploadingImages: false,
     paletteOpen: false,
     paletteIndex: 0,
     paletteItems: [],
@@ -273,6 +360,39 @@ export function createChatWorkbench(container, ctx) {
     renderSidebar();
     renderHeader();
     renderComposerControls();
+  }
+
+  async function checkCurrentThreadPlansMd({ notifyOnChange = false } = {}) {
+    const t = currentThread();
+    if (!t || !t.plans_md) return;
+    const convAtStart = state.selectedConvId;
+    const data = await apiFetch("/api/plans/projects").catch(() => null);
+    if (!data || !Array.isArray(data.items) || state.selectedConvId !== convAtStart) return;
+    const item = data.items.find((x) => x.plans_md === t.plans_md);
+    if (!item || !item.status) return;
+
+    const prev = state.projectPlanSnapshots.get(t.plans_md) || null;
+    state.projectPlanSnapshots.set(t.plans_md, item.status);
+    renderHeader();
+
+    if (notifyOnChange && prev && prev.sha256 && item.status.sha256 && prev.sha256 !== item.status.sha256) {
+      if (item.status.state === "ready") {
+        addNotice(
+          "检测到 PLANS.md 已更新（可自动同步至计划编排）",
+          `<div class="row" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+            <span>阶段「<strong>${esc(item.status.phase || "")}</strong>」· 共 <strong>${esc(item.status.unit_count)}</strong> 个执行单元</span>
+            <button class="btn btn-sm btn-primary btn-open-plan-studio" data-open-plan="${esc(t.plans_md)}" type="button">在计划编排中打开</button>
+          </div>`,
+          "ok"
+        );
+      } else if (item.status.state === "error") {
+        addNotice(
+          "PLANS.md 已变更但存在格式错误",
+          `<div class="alert alert-err">${esc(item.status.error || "解析失败")}</div>`,
+          "err"
+        );
+      }
+    }
   }
 
   async function loadTurnsAndSlash(convId) {
@@ -425,6 +545,15 @@ export function createChatWorkbench(container, ctx) {
               }
             }
             renderLiveTurn();
+          } else if (inner.event === "timeout_warning") {
+            state.liveTurn.statusText = "耗时提醒（仍在运行中）";
+            renderLiveTurn();
+            addNotice(
+              "长耗时提醒（进程未中断）",
+              `<div class="alert alert-warn">${esc(inner.message || "本轮执行耗时较长，进程仍在继续运行。")}</div>`,
+              "warn"
+            );
+            ctx.toast(inner.message || "本轮耗时较长，进程仍在运行", "warn");
           }
           return;
         }
@@ -439,6 +568,15 @@ export function createChatWorkbench(container, ctx) {
           if (state.liveTurn) {
             state.liveTurn.statusText = "已发送 SIGINT 中断信号...";
             renderLiveTurn();
+          } else if (inner.event === "timeout_warning") {
+            state.liveTurn.statusText = "耗时提醒（仍在运行中）";
+            renderLiveTurn();
+            addNotice(
+              "长耗时提醒（进程未中断）",
+              `<div class="alert alert-warn">${esc(inner.message || "本轮执行耗时较长，进程仍在继续运行。")}</div>`,
+              "warn"
+            );
+            ctx.toast(inner.message || "本轮耗时较长，进程仍在运行", "warn");
           }
           return;
         }
@@ -459,6 +597,7 @@ export function createChatWorkbench(container, ctx) {
                 state.liveTurn = null;
                 renderLiveTurn();
               }
+              checkCurrentThreadPlansMd({ notifyOnChange: true }).catch(() => {});
             }).catch(() => {});
           }
           return;
@@ -502,8 +641,11 @@ export function createChatWorkbench(container, ctx) {
     state.selectedConvId = convId;
     state.liveTurn = null;
     state.localNotices = [];
+    state.pendingAttachments = [];
+    renderAttachmentsBar();
     renderSidebar();
     await loadTurnsAndSlash(convId);
+    checkCurrentThreadPlansMd({ notifyOnChange: false }).catch(() => {});
     bindStream(convId);
   }
 
@@ -649,13 +791,91 @@ export function createChatWorkbench(container, ctx) {
     return false;
   }
 
+  function renderAttachmentsBar() {
+    const bar = container.querySelector("#composer-attachments");
+    if (!bar) return;
+    if (state.pendingAttachments.length === 0 && !state.uploadingImages) {
+      bar.innerHTML = "";
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    const chips = state.pendingAttachments
+      .map(
+        (att, idx) => `
+          <div class="attach-chip">
+            <img class="chat-zoomable" src="${esc(att.url)}" alt="${esc(att.name)}" data-path="${esc(att.path)}" title="点击预览" />
+            <span class="mono" style="font-size:11px; max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(att.name)}</span>
+            <button class="attach-remove" data-idx="${idx}" type="button" title="移除">×</button>
+          </div>
+        `
+      )
+      .join("");
+    const uploadingBadge = state.uploadingImages
+      ? `<span class="badge badge-running" style="align-self:center;">上传图片中...</span>`
+      : "";
+    bar.innerHTML = `${chips}${uploadingBadge}`;
+    bar.querySelectorAll(".attach-remove").forEach((btn) => {
+      btn.onclick = () => {
+        state.pendingAttachments.splice(Number(btn.dataset.idx), 1);
+        renderAttachmentsBar();
+        renderComposerControls();
+      };
+    });
+    bar.querySelectorAll(".chat-zoomable").forEach((img) => {
+      img.onclick = () => openImageLightbox(img);
+    });
+  }
+
+  function openImageLightbox(img) {
+    const pathNote = img.dataset.path || img.src;
+    ctx.openModal(
+      img.alt || "图片预览",
+      `<div class="lightbox-wrap">
+        <img src="${esc(img.src)}" alt="${esc(img.alt || "")}" class="lightbox-img" />
+        <div class="muted mono" style="margin-top:8px; word-break:break-all; font-size:11px;">${esc(pathNote)}</div>
+      </div>`
+    );
+  }
+
+  async function uploadImageFile(file) {
+    const convId = state.selectedConvId;
+    if (!convId) {
+      ctx.toast("请先选择一个会话后再上传图片", "err");
+      return;
+    }
+    state.uploadingImages = true;
+    renderAttachmentsBar();
+    renderComposerControls();
+    try {
+      const fd = new FormData();
+      fd.append("file", file, file.name || "screenshot.png");
+      const resp = await fetch(`/api/conversations/${encodeURIComponent(convId)}/uploads`, {
+        method: "POST",
+        body: fd,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `${resp.status} ${resp.statusText}`);
+      }
+      state.pendingAttachments.push(data);
+    } catch (err) {
+      ctx.toast(`图片上传失败：${err.message}`, "err");
+    } finally {
+      state.uploadingImages = false;
+      renderAttachmentsBar();
+      renderComposerControls();
+    }
+  }
+
   async function sendPrompt() {
     const convId = state.selectedConvId;
     const t = currentThread();
     const raw = state.draft;
-    if (!convId || !raw.trim()) return;
+    const hasImages = state.pendingAttachments.length > 0;
+    if (!convId || (!raw.trim() && !hasImages)) return;
 
-    if (raw.trim().startsWith("/")) {
+    if (raw.trim().startsWith("/") && !hasImages) {
       const firstTok = raw.trim().split(/\s+/)[0];
       const wbSet = new Set(["/help", "/reload", "/mode", "/model", "/compact", "/switch", "/plan-import", "/tui"]);
       if (wbSet.has(firstTok)) {
@@ -678,13 +898,20 @@ export function createChatWorkbench(container, ctx) {
       return;
     }
 
+    let finalPrompt = raw;
+    if (hasImages) {
+      const baseText = raw.trim() ? raw.replace(/\s+$/, "") : "请查看附图。";
+      const listLines = state.pendingAttachments.map((att) => `- ${att.path}`).join("\n");
+      finalPrompt = `${baseText}\n\n[用户附图，请使用 read_file 查看]\n${listLines}`;
+    }
+
     const overrides = {
       mode: state.mode || null,
       model: state.model || null,
       dangerously_skip_permissions: state.dangerouslySkipPermissions,
     };
 
-    const body = { prompt: raw, overrides };
+    const body = { prompt: finalPrompt, overrides };
     if (t && t.cwd) body.cwd = t.cwd;
 
     try {
@@ -694,9 +921,11 @@ export function createChatWorkbench(container, ctx) {
       });
       state.runtime = res.runtime || { active: true, kind: "chat_turn", id: res.turn_id, conversation_id: convId };
       state.draft = "";
+      state.pendingAttachments = [];
       state.paletteOpen = false;
       const ta = container.querySelector("#chat-input");
       if (ta) ta.value = "";
+      renderAttachmentsBar();
       renderSlashPalette();
       renderHeader();
       renderComposerControls();
@@ -779,7 +1008,9 @@ export function createChatWorkbench(container, ctx) {
           <div class="composer-box">
             <div id="slash-palette" class="slash-palette hidden"></div>
             <div id="composer-busy-banner" class="alert alert-warn hidden"></div>
-            <textarea id="chat-input" class="textarea chat-textarea" placeholder="输入消息直接对话，或输入 / 查看全部工作台命令、工作区技能与 AGY 命令（Enter 发送，Shift+Enter 换行）"></textarea>
+            <div id="composer-attachments" class="composer-attachments hidden"></div>
+            <input id="wb-image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" multiple class="hidden" />
+            <textarea id="chat-input" class="textarea chat-textarea" placeholder="输入消息直接对话（支持 Ctrl+V 粘贴截图或拖拽图片），或输入 / 查看全部命令与技能（Enter 发送，Shift+Enter 换行）"></textarea>
             <div id="composer-controls" class="row composer-controls"></div>
           </div>
         </section>
@@ -812,6 +1043,45 @@ export function createChatWorkbench(container, ctx) {
     };
 
     const ta = container.querySelector("#chat-input");
+    const fileInput = container.querySelector("#wb-image-input");
+    const composerBox = container.querySelector(".composer-box");
+    fileInput.onchange = async (e) => {
+      const files = Array.from(e.target.files || []);
+      fileInput.value = "";
+      for (const f of files) {
+        await uploadImageFile(f);
+      }
+    };
+    ta.addEventListener("paste", async (e) => {
+      const items = Array.from(e.clipboardData?.items || []);
+      const imgFiles = items
+        .filter((it) => it.kind === "file" && it.type.startsWith("image/"))
+        .map((it) => it.getAsFile())
+        .filter(Boolean);
+      if (imgFiles.length === 0) return;
+      e.preventDefault();
+      for (const f of imgFiles) {
+        await uploadImageFile(f);
+      }
+    });
+    composerBox.addEventListener("dragover", (e) => {
+      if (Array.from(e.dataTransfer?.types || []).includes("Files")) {
+        e.preventDefault();
+        composerBox.classList.add("drag-active");
+      }
+    });
+    composerBox.addEventListener("dragleave", () => {
+      composerBox.classList.remove("drag-active");
+    });
+    composerBox.addEventListener("drop", async (e) => {
+      composerBox.classList.remove("drag-active");
+      const files = Array.from(e.dataTransfer?.files || []).filter((f) => f.type.startsWith("image/") || IMAGE_EXT_RE.test(f.name || ""));
+      if (files.length === 0) return;
+      e.preventDefault();
+      for (const f of files) {
+        await uploadImageFile(f);
+      }
+    });
     ta.oninput = (e) => {
       state.draft = e.target.value;
       updatePaletteFromDraft();
@@ -854,6 +1124,19 @@ export function createChatWorkbench(container, ctx) {
     };
 
     container.querySelector("#chat-timeline").addEventListener("click", async (e) => {
+      const zoomImg = e.target.closest(".chat-zoomable");
+      if (zoomImg) {
+        openImageLightbox(zoomImg);
+        return;
+      }
+      const openPlanBtn = e.target.closest(".btn-open-plan-studio");
+      if (openPlanBtn) {
+        const mdPath = openPlanBtn.dataset.openPlan;
+        if (mdPath) {
+          ctx.openPlansMdInStudio(mdPath);
+        }
+        return;
+      }
       const btn = e.target.closest(".copy-code-btn");
       if (!btn) return;
       const codeEl = btn.closest(".md-code-wrap")?.querySelector("pre code");
@@ -940,6 +1223,11 @@ export function createChatWorkbench(container, ctx) {
       rtPill = `<span class="badge badge-running"><span class="status-dot busy" style="margin-right:5px;"></span>${esc(label)}</span>`;
     }
 
+    const snap = t.plans_md ? state.projectPlanSnapshots.get(t.plans_md) : null;
+    const planBtnLabel = snap && snap.state === "ready"
+      ? `打开 PLANS.md (${snap.unit_count} 单元)`
+      : "打开 PLANS.md";
+
     hdr.innerHTML = `
       <div style="min-width:0;">
         <div class="row" style="gap:8px;">
@@ -953,7 +1241,7 @@ export function createChatWorkbench(container, ctx) {
       </div>
       <div class="row">
         ${rt.active && rt.kind === "plan_run" && rt.id ? `<button id="wb-jump-run" class="btn btn-sm btn-primary" type="button">查看任务控制台</button>` : ""}
-        ${t.plans_md ? `<button id="wb-import-plans" class="btn btn-sm" type="button">导入 PLANS.md</button>` : ""}
+        ${t.plans_md ? `<button id="wb-import-plans" class="btn btn-sm" type="button">${esc(planBtnLabel)}</button>` : ""}
         <button id="wb-copy-tui" class="btn btn-sm" type="button">复制 TUI 命令</button>
         <button id="wb-reload-turns" class="btn btn-sm" type="button">刷新历史</button>
       </div>
@@ -1032,7 +1320,7 @@ export function createChatWorkbench(container, ctx) {
                 </div>
                 <span class="muted mono" style="font-size:11px;">${esc(formatTime(turn.started_at))}</span>
               </div>
-              ${userTexts ? `<div class="msg-bubble msg-user"><pre class="msg-user-pre">${esc(userTexts)}</pre></div>` : ""}
+              ${renderUserBubbleHtml(userTexts)}
               ${toolsHtml}
               ${replyHtml}
               ${errHtml}
@@ -1052,7 +1340,7 @@ export function createChatWorkbench(container, ctx) {
     box.innerHTML = state.localNotices
       .map(
         (n) => `
-          <div class="msg-turn notice-card ${n.kind === "err" ? "notice-err" : ""}">
+          <div class="msg-turn notice-card ${n.kind === "err" ? "notice-err" : (n.kind === "warn" ? "notice-warn" : "")}">
             <div class="row" style="justify-content:space-between; margin-bottom:6px;">
               <strong>${esc(n.title)}</strong>
               <span class="muted mono">${esc(n.ts)}</span>
@@ -1095,7 +1383,7 @@ export function createChatWorkbench(container, ctx) {
           </div>
           <span class="muted mono">${esc(live.id)}</span>
         </div>
-        ${live.prompt ? `<div class="msg-bubble msg-user"><pre class="msg-user-pre">${esc(live.prompt)}</pre></div>` : ""}
+        ${renderUserBubbleHtml(live.prompt)}
         ${toolsHtml}
         ${live.text ? `<div class="msg-bubble msg-assistant md-content">${renderMarkdown(live.text)}</div>` : '<div class="muted" style="padding:6px 0;">等待模型流式输出...</div>'}
         ${live.error ? `<div class="alert alert-err" style="margin-top:6px;">${esc(live.error)}</div>` : ""}
@@ -1183,10 +1471,15 @@ export function createChatWorkbench(container, ctx) {
         跳过权限确认
       </label>
       <div style="flex:1;"></div>
+      <button id="wb-attach-img-btn" class="btn btn-sm" type="button" ${!state.selectedConvId || state.uploadingImages ? "disabled" : ""}>📎 图片</button>
       <button id="wb-help-btn" class="btn btn-sm btn-ghost" type="button">/help</button>
       ${isBusy ? `<button id="wb-stop-btn" class="btn btn-danger" type="button">停止 (SIGINT)</button>` : ""}
-      <button id="wb-send-btn" class="btn btn-primary" type="button" ${!state.selectedConvId || isBusy ? "disabled" : ""}>发送</button>
+      <button id="wb-send-btn" class="btn btn-primary" type="button" ${!state.selectedConvId || isBusy || state.uploadingImages ? "disabled" : ""}>发送</button>
     `;
+
+    bar.querySelector("#wb-attach-img-btn").onclick = () => {
+      container.querySelector("#wb-image-input")?.click();
+    };
 
     bar.querySelector("#wb-mode-select").onchange = (e) => {
       state.mode = e.target.value;

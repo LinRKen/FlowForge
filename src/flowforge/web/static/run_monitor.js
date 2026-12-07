@@ -26,6 +26,7 @@ export function createRunMonitor(container, ctx) {
     const t = ev.type || "event";
     if (t === "snapshot") return;
     let line = "";
+    let isWarn = false;
     if (t === "unit_start") {
       line = `[UNIT #${ev.unit_id}] 开始 (${ev.mode}): ${ev.caption || ""}`;
     } else if (t === "stream_event") {
@@ -38,6 +39,10 @@ export function createRunMonitor(container, ctx) {
           const err = su.tool_info && su.tool_info.error ? ` ERROR=${JSON.stringify(su.tool_info.error)}` : "";
           line = `[TOOL #${su.step_index} ${su.state}] ${su.tool_name || ""}${err}`;
         }
+      } else if (p.event === "timeout_warning") {
+        isWarn = true;
+        line = `[WARNING] ${p.message || "执行耗时较长，进程仍在继续运行"}`;
+        ctx.toast(line, "warn");
       } else if (p.event === "result") {
         const r = p.result || {};
         const denied = r.denied_actions && r.denied_actions.length ? ` DENIED=${JSON.stringify(r.denied_actions)}` : "";
@@ -55,11 +60,11 @@ export function createRunMonitor(container, ctx) {
       line = `[${t}] ${JSON.stringify(ev)}`;
     }
     if (!line) return;
-    state.streamLines.push({ type: t, text: line, raw: ev });
+    state.streamLines.push({ type: t, text: line, isWarn, raw: ev });
     const box = container.querySelector("#sse-stream-box");
     if (box) {
       const div = document.createElement("div");
-      div.className = "stream-line";
+      div.className = isWarn ? "stream-line stream-warn" : "stream-line";
       div.textContent = line;
       box.appendChild(div);
       box.scrollTop = box.scrollHeight;
@@ -307,7 +312,7 @@ export function createRunMonitor(container, ctx) {
       el.innerHTML = `
         ${softDenyBanner}
         <div id="sse-stream-box" class="stream-box">${
-          state.streamLines.map((l) => `<div class="stream-line">${esc(l.text)}</div>`).join("") ||
+          state.streamLines.map((l) => `<div class="${l.isWarn ? "stream-line stream-warn" : "stream-line"}">${esc(l.text)}</div>`).join("") ||
           `<span class="muted">等待 SSE 实时事件流...</span>`
         }</div>
       `;

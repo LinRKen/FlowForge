@@ -69,6 +69,11 @@ async function bootstrap() {
     } else {
       chat.onDeactivate();
     }
+    if (name === "studio") {
+      studio.onActivate();
+    } else {
+      studio.onDeactivate();
+    }
   }
 
   ctx.openRunInMonitor = async (runId) => {
@@ -76,9 +81,9 @@ async function bootstrap() {
     await monitor.openRun(runId);
   };
 
-  ctx.openPlansMdInStudio = (plansMdPath) => {
+  ctx.openPlansMdInStudio = async (plansMdPath) => {
     switchView("studio");
-    studio.openImportMd(plansMdPath);
+    await studio.openProjectPlan(plansMdPath);
   };
 
   ctx.openConversationInChat = async (convId) => {
@@ -91,7 +96,6 @@ async function bootstrap() {
   };
   document.getElementById("tab-studio").onclick = () => {
     switchView("studio");
-    studio.refresh().catch(() => {});
   };
   document.getElementById("tab-monitor").onclick = () => {
     switchView("monitor");
@@ -99,6 +103,34 @@ async function bootstrap() {
   };
 
   await Promise.all([chat.init(), studio.init(), monitor.init()]);
+
+  let currentBootId = meta?.runtime?.boot_id || null;
+  let currentStaticVersion = meta?.runtime?.static_version || null;
+  const reloadBtn = document.getElementById("btn-ui-reload");
+  if (reloadBtn) {
+    reloadBtn.onclick = () => window.location.reload();
+  }
+
+  setInterval(async () => {
+    if (document.visibilityState !== "visible") return;
+    const latest = await apiFetch("/api/meta").catch(() => null);
+    if (!latest) return;
+    ctx.meta = latest;
+    const rt = latest.runtime || {};
+    if (rt.boot_id && currentBootId && rt.boot_id !== currentBootId) {
+      currentBootId = rt.boot_id;
+      toast("检测到后端服务已热重启，数据已同步", "ok");
+      chat.onActivate();
+      studio.refresh().catch(() => {});
+    } else if (rt.boot_id && !currentBootId) {
+      currentBootId = rt.boot_id;
+    }
+    if (rt.static_version && currentStaticVersion && rt.static_version !== currentStaticVersion) {
+      if (reloadBtn) reloadBtn.classList.remove("hidden");
+    } else if (rt.static_version && !currentStaticVersion) {
+      currentStaticVersion = rt.static_version;
+    }
+  }, 5000);
 }
 
 bootstrap().catch((err) => toast(err.message, "err"));

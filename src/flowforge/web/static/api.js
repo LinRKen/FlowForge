@@ -17,7 +17,10 @@ export async function apiFetch(url, options = {}) {
     }
   }
   if (!resp.ok) {
-    throw new Error(data.error || `${resp.status} ${resp.statusText}`);
+    const err = new Error(data.error || `${resp.status} ${resp.statusText}`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
