@@ -7,7 +7,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import flowforge.config as config_mod
-from flowforge.config import ConfigError, DEFAULT_CONFIG, load_config
+from flowforge.config import ConfigError, DEFAULT_CONFIG, load_config, parse_duration_seconds
 from flowforge.defaults import (
     DEFAULT_AGY_DATA_DIR,
     DEFAULT_AGY_EXECUTABLE,
@@ -31,6 +31,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIsNone(config.agy_model)
         self.assertFalse(config.dangerously_skip_permissions)
         self.assertIsNone(config.print_timeout)
+        self.assertIsNone(config.agy_warn_after)
         self.assertEqual(config.protocol_log_dir, DEFAULT_LOG_DIR)
         self.assertEqual(config.runs_dir, DEFAULT_RUNS_DIR)
         self.assertEqual(config.plans_dir, DEFAULT_PLANS_DIR)
@@ -56,7 +57,8 @@ agy:
   mode: auto
   model: gemini-4-hydrogen-low
   dangerously_skip_permissions: true
-  print_timeout: "10m"
+  print_timeout: null
+  warn_after: "15m"
 paths:
   protocol_logs: custom_logs
   runs: custom_runs
@@ -74,7 +76,8 @@ timezone: UTC
             self.assertEqual(config.agy_mode, "auto")
             self.assertEqual(config.agy_model, "gemini-4-hydrogen-low")
             self.assertTrue(config.dangerously_skip_permissions)
-            self.assertEqual(config.print_timeout, "10m")
+            self.assertIsNone(config.print_timeout)
+            self.assertEqual(config.agy_warn_after, "15m")
             self.assertEqual(config.protocol_log_dir, REPOSITORY_ROOT / "custom_logs")
             self.assertEqual(config.runs_dir, REPOSITORY_ROOT / "custom_runs")
             self.assertEqual(config.plans_dir, REPOSITORY_ROOT / "custom_plans")
@@ -113,6 +116,7 @@ paths:
             "web:\n  port: 70000",
             "web:\n  port: true",
             "web:\n  host: ''",
+            "agy:\n  warn_after: 'invalid-time'",
         ]
         with tempfile.TemporaryDirectory() as tmpdir:
             for idx, content in enumerate(bad_configs):
@@ -121,3 +125,13 @@ paths:
                 with self.subTest(idx=idx, content=content):
                     with self.assertRaises(ConfigError):
                         load_config(p)
+
+    def test_parse_duration_seconds(self) -> None:
+        self.assertIsNone(parse_duration_seconds(None))
+        self.assertIsNone(parse_duration_seconds(""))
+        self.assertIsNone(parse_duration_seconds("0s"))
+        self.assertEqual(parse_duration_seconds("15m"), 900.0)
+        self.assertEqual(parse_duration_seconds("1h30m"), 5400.0)
+        self.assertAlmostEqual(parse_duration_seconds("0.2s") or 0.0, 0.2)
+        with self.assertRaises(ConfigError):
+            parse_duration_seconds("abc")

@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from flowforge.agy.ids import validate_conversation_id
 from flowforge.agy.log import EventLog
-from flowforge.config import ALLOWED_AGY_MODES
+from flowforge.config import ALLOWED_AGY_MODES, parse_duration_seconds
 from flowforge.defaults import DEFAULT_AGY_EXECUTABLE, DEFAULT_LOG_DIR, LOG_TIMEZONE
 
 SOFT_DENY_STDERR_MARKERS = (
@@ -104,6 +105,17 @@ def _append_unique_int(target: list[int], value: Any) -> None:
         target.append(value)
 
 
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes}m{secs}s"
+    return f"{minutes}m{secs}s"
+
+
 def _detect_stderr_denials(stderr_text: str) -> list[dict[str, Any]]:
     lowered = stderr_text.lower()
     if any(marker in lowered for marker in SOFT_DENY_STDERR_MARKERS):
@@ -123,6 +135,7 @@ def run_prompt(
     model: str | None = None,
     dangerously_skip_permissions: bool = False,
     print_timeout: str | None = None,
+    warn_after: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> AgyTurnResult:
@@ -174,6 +187,9 @@ def run_prompt(
             recorded_at=started_dt,
         )
 
+    warn_seconds = parse_duration_seconds(warn_after) if warn_after is not None else None
+    started_mono = time.monotonic()
+
     proc = subprocess.Popen(
         command,
         cwd=str(cwd_path),
@@ -208,19 +224,54 @@ def run_prompt(
     result_payload: dict[str, Any] | None = None
     interrupted_by_signal = False
     pending_events: list[tuple[str, Any, datetime]] = []
+    io_lock = threading.Lock()
+    warn_stopped = False
+    warn_timer: threading.Timer | None = None
 
     def _record_line(kind: str, payload: Any) -> None:
         nonlocal event_log, log_path
         now = datetime.now(timezone)
-        if event_log is None:
-            pending_events.append((kind, payload, now))
-            return
-        log_path = event_log.record(
-            kind,
-            payload,
-            invocation_id=invocation_id,
-            recorded_at=now,
-        )
+        with io_lock:
+            if event_log is None:
+                pending_events.append((kind, payload, now))
+                return
+            log_path = event_log.record(
+                kind,
+                payload,
+                invocation_id=invocation_id,
+                recorded_at=now,
+            )
+
+    def _on_warn() -> None:
+        nonlocal warn_timer
+        with io_lock:
+            if warn_stopped or proc.poll() is not None:
+                return
+            elapsed = max(0.0, time.monotonic() - started_mono)
+            conv_snap = effective_conv_id
+        warn_ev = {
+            "event": "timeout_warning",
+            "conversation_id": conv_snap,
+            "elapsed_seconds": round(elapsed, 2),
+            "warn_after": warn_after,
+            "message": f"本轮已运行 {_format_elapsed(elapsed)}（超过警告阈值 {warn_after}），进程仍在继续执行，未自动中断；如需人工干预请点击「停止 (SIGINT)」。",
+        }
+        _record_line("stream_event", warn_ev)
+        if on_event is not None:
+            on_event(warn_ev)
+        if warn_seconds is not None:
+            with io_lock:
+                if not warn_stopped and proc.poll() is None:
+                    t = threading.Timer(warn_seconds, _on_warn)
+                    t.daemon = True
+                    warn_timer = t
+                    t.start()
+
+    if warn_seconds is not None:
+        initial_timer = threading.Timer(warn_seconds, _on_warn)
+        initial_timer.daemon = True
+        warn_timer = initial_timer
+        initial_timer.start()
 
     def _process_stdout_line(raw_line: str) -> None:
         nonlocal effective_conv_id, event_log, log_path, result_payload
@@ -236,27 +287,29 @@ def run_prompt(
             _record_line("stream_invalid", {"raw": stripped})
             return
 
-        if event_log is None and obj.get("event") == "init":
+        if obj.get("event") == "init":
             init_cid = obj.get("conversation_id")
             if isinstance(init_cid, str) and init_cid.strip():
-                effective_conv_id = validate_conversation_id(init_cid.strip())
-                event_log = EventLog(effective_conv_id, log_dir=log_dir, timezone=timezone)
-                start_payload_with_id = dict(start_payload)
-                start_payload_with_id["conversation_id"] = effective_conv_id
-                log_path = event_log.record(
-                    "invocation_start",
-                    start_payload_with_id,
-                    invocation_id=invocation_id,
-                    recorded_at=started_dt,
-                )
-                for p_kind, p_payload, p_ts in pending_events:
-                    log_path = event_log.record(
-                        p_kind,
-                        p_payload,
-                        invocation_id=invocation_id,
-                        recorded_at=p_ts,
-                    )
-                pending_events.clear()
+                with io_lock:
+                    if event_log is None:
+                        effective_conv_id = validate_conversation_id(init_cid.strip())
+                        event_log = EventLog(effective_conv_id, log_dir=log_dir, timezone=timezone)
+                        start_payload_with_id = dict(start_payload)
+                        start_payload_with_id["conversation_id"] = effective_conv_id
+                        log_path = event_log.record(
+                            "invocation_start",
+                            start_payload_with_id,
+                            invocation_id=invocation_id,
+                            recorded_at=started_dt,
+                        )
+                        for p_kind, p_payload, p_ts in pending_events:
+                            log_path = event_log.record(
+                                p_kind,
+                                p_payload,
+                                invocation_id=invocation_id,
+                                recorded_at=p_ts,
+                            )
+                        pending_events.clear()
 
         _record_line("stream_event", obj)
         if on_event is not None:
@@ -310,6 +363,12 @@ def run_prompt(
         except Exception:
             pass
     finally:
+        with io_lock:
+            warn_stopped = True
+            active_timer = warn_timer
+            warn_timer = None
+        if active_timer is not None:
+            active_timer.cancel()
         try:
             proc.stdout.close()
         except Exception:

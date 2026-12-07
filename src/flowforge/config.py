@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,10 +25,33 @@ from flowforge.defaults import (
 
 DEFAULT_CONFIG_PATH = REPOSITORY_ROOT / "config.yaml"
 ALLOWED_AGY_MODES = frozenset({"accept-edits", "auto", "plan"})
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([hms])")
+_DURATION_UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0}
 
 
 class ConfigError(ValueError):
     """The FlowForge-agy YAML configuration is invalid or cannot be read."""
+
+
+def parse_duration_seconds(spec: str | None) -> float | None:
+    """Parse duration strings such as '15m', '900s', '1h30m', '0.5s' into seconds."""
+    if spec is None:
+        return None
+    if not isinstance(spec, str):
+        raise ConfigError("duration must be a string or null")
+    cleaned = spec.strip()
+    if not cleaned:
+        return None
+    total = 0.0
+    pos = 0
+    for match in _DURATION_TOKEN_RE.finditer(cleaned):
+        if match.start() != pos:
+            raise ConfigError(f"invalid duration format: {spec!r}")
+        total += float(match.group(1)) * _DURATION_UNIT_SECONDS[match.group(2)]
+        pos = match.end()
+    if pos != len(cleaned) or pos == 0:
+        raise ConfigError(f"invalid duration format: {spec!r}")
+    return total if total > 0 else None
 
 
 @dataclass(frozen=True)
@@ -38,6 +62,7 @@ class FlowForgeConfig:
     agy_model: str | None = None
     dangerously_skip_permissions: bool = False
     print_timeout: str | None = None
+    agy_warn_after: str | None = None
     protocol_log_dir: Path = DEFAULT_LOG_DIR
     runs_dir: Path = DEFAULT_RUNS_DIR
     plans_dir: Path = DEFAULT_PLANS_DIR
@@ -122,6 +147,7 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
             "model",
             "dangerously_skip_permissions",
             "print_timeout",
+            "warn_after",
         },
         "agy",
     )
@@ -142,6 +168,9 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
         raise ConfigError("agy.dangerously_skip_permissions must be a boolean")
 
     print_timeout = _optional_str(agy.get("print_timeout"), "agy.print_timeout")
+    warn_after = _optional_str(agy.get("warn_after"), "agy.warn_after")
+    if warn_after is not None:
+        parse_duration_seconds(warn_after)
 
     paths = _mapping(root.get("paths", {}), "paths")
     _check_keys(paths, {"protocol_logs", "runs", "plans", "threads_file"}, "paths")
@@ -174,6 +203,7 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
         agy_model=agy_model,
         dangerously_skip_permissions=skip_perms,
         print_timeout=print_timeout,
+        agy_warn_after=warn_after,
         protocol_log_dir=log_dir,
         runs_dir=runs_dir,
         plans_dir=plans_dir,

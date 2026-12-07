@@ -153,3 +153,37 @@ sys.exit(1)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.finished_reason, "interrupted")
             self.assertEqual(result.outcome, "interrupted_or_unknown")
+
+    def test_warn_after_emits_timeout_warning_without_killing_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fake_agy = _write_fake_agy(
+                root,
+                """
+import json, sys, time
+conv = "conv-warn"
+print(json.dumps({"event": "init", "conversation_id": conv}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 0, "state": "DONE", "step_type": "user_input"}}), flush=True)
+time.sleep(0.35)
+print(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "Finished slowly"}}), flush=True)
+print(json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": "Finished slowly"}}), flush=True)
+""",
+            )
+            emitted: list[dict] = []
+            result = run_prompt(
+                "Slow long turn",
+                conversation_id="conv-warn",
+                cwd=root,
+                agy_executable=str(fake_agy),
+                log_dir=root / "logs",
+                print_timeout=None,
+                warn_after="0.1s",
+                on_event=emitted.append,
+            )
+            self.assertEqual(result.outcome, "completed")
+            self.assertEqual(result.response_text, "Finished slowly")
+            self.assertNotIn("--print-timeout", result.command)
+            warnings = [ev for ev in emitted if ev.get("event") == "timeout_warning"]
+            self.assertGreaterEqual(len(warnings), 1)
+            self.assertEqual(warnings[0]["warn_after"], "0.1s")
+            self.assertIn("进程仍在继续执行", warnings[0]["message"])
