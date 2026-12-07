@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import signal
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from datetime import datetime
@@ -15,7 +16,9 @@ from zoneinfo import ZoneInfo
 from flowforge.agy.ids import validate_conversation_id
 from flowforge.agy.runner import run_prompt
 from flowforge.config import FlowForgeConfig, load_config
-from flowforge.executor.plan import ExecutionPlan, load_plan, validate_plan_mapping
+from flowforge.defaults import REPOSITORY_ROOT
+from flowforge.executor.plan import ExecutionPlan, PlanUnit, load_plan, validate_plan_mapping
+from flowforge.executor.plan_sync import collapse_script_to_command
 from flowforge.executor.reality import capture_reality
 from flowforge.executor.state import RunStore, atomic_write_json
 from flowforge.interfaces.logs import InterfaceError
@@ -149,6 +152,38 @@ def run_script(
     }
 
 
+def resolve_template_prompt_for_unit(unit: PlanUnit) -> tuple[str, str] | None:
+    """Render @commit_* template script units into agy prompts enriched with unit metadata."""
+    if unit.prompt is not None or unit.script is None:
+        return None
+    placeholder = collapse_script_to_command(unit.script)
+    if placeholder is None or not placeholder.startswith("@commit_"):
+        return None
+    template_name = placeholder[1:]
+    render_script = REPOSITORY_ROOT / "template" / "scripts" / "render_template.py"
+    proc = subprocess.run(
+        [sys.executable, str(render_script), template_name],
+        cwd=str(REPOSITORY_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ExecutorError(f"渲染提交模板 {placeholder} 失败：{proc.stderr.strip() or proc.returncode}")
+
+    header = (
+        "[执行单元上下文]\n"
+        f"- unit_id: {unit.id}\n"
+        f"- caption: {unit.caption}\n"
+        f"- template: {placeholder}\n"
+        f"- scope: {unit.scope if unit.scope is not None else 'null'}\n"
+        f"- source_branch: {unit.source_branch if unit.source_branch is not None else 'null'}\n"
+        f"- target_branch: {unit.target_branch if unit.target_branch is not None else 'null'}\n"
+        f"- note: {unit.note if unit.note is not None else 'null'}\n"
+    )
+    return placeholder, f"{header}\n{proc.stdout.strip()}\n"
+
+
 def _drive_run(
     store: RunStore,
     plan: ExecutionPlan,
@@ -176,6 +211,18 @@ def _drive_run(
 
         unit = plan.units[idx]
         breakpoints = set(state.get("breakpoints") or [])
+        tpl_resolved = resolve_template_prompt_for_unit(unit)
+        effective_prompt = (
+            unit.prompt
+            if unit.prompt is not None
+            else (tpl_resolved[1] if tpl_resolved is not None else None)
+        )
+        unit_mode = (
+            "prompt"
+            if unit.prompt is not None
+            else ("template_prompt" if tpl_resolved is not None else "script")
+        )
+
         state["status"] = "running"
         store.write_state(state, timezone=tz)
         store.append_event("unit_start", {"unit_id": unit.id, "unit_index": idx}, timezone=tz)
@@ -187,8 +234,8 @@ def _drive_run(
                 "unit_id": unit.id,
                 "unit_index": idx,
                 "caption": unit.caption,
-                "mode": "prompt" if unit.prompt is not None else "script",
-                "prompt": unit.prompt,
+                "mode": unit_mode,
+                "prompt": effective_prompt,
                 "script": unit.script,
             },
         )
@@ -196,7 +243,7 @@ def _drive_run(
         reality_before = capture_reality(project_root, timezone=tz)
         attempt_num = store.next_attempt_number(unit.id)
 
-        if unit.prompt is not None:
+        if effective_prompt is not None:
             def _forward_agy(ev: dict[str, Any]) -> None:
                 _emit(
                     on_event,
@@ -209,7 +256,7 @@ def _drive_run(
                 )
 
             agy_res = run_prompt(
-                unit.prompt,
+                effective_prompt,
                 conversation_id=conversation_id,
                 cwd=project_root,
                 agy_executable=config.agy_executable,
@@ -219,12 +266,14 @@ def _drive_run(
                 model=config.agy_model,
                 dangerously_skip_permissions=config.dangerously_skip_permissions,
                 print_timeout=config.print_timeout,
+                warn_after=config.agy_warn_after,
                 on_event=_forward_agy if on_event is not None else None,
                 on_process=on_process,
             )
             exec_record: dict[str, Any] = {
-                "mode": "prompt",
-                "prompt": unit.prompt,
+                "mode": unit_mode,
+                "prompt": effective_prompt,
+                **({"script": unit.script, "template": tpl_resolved[0]} if tpl_resolved is not None else {}),
                 **agy_res.as_dict(),
             }
             outcome = agy_res.outcome

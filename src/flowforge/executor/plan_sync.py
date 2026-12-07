@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import os
 import re
 import tempfile
@@ -55,6 +56,7 @@ class CompiledPlan:
     phases: tuple[str, ...]
     plan: ExecutionPlan
     suggested_breakpoints: tuple[int, ...]
+    sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,32 @@ class SyncResult:
     updated_text: str
     sync_prompt: str
     review_prompt: str
+    previous_sha256: str = ""
+    new_sha256: str = ""
+
+
+class PlansMdConflictError(Exception):
+    """Raised when disk PLANS.md SHA-256 differs from the caller's expected base hash."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        plans_md_path: Path,
+        expected_sha256: str,
+        current_sha256: str,
+        diff: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.plans_md_path = plans_md_path
+        self.expected_sha256 = expected_sha256
+        self.current_sha256 = current_sha256
+        self.diff = diff
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute hex SHA-256 digest of a file."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _strip_outer_backticks(raw: str) -> str:
@@ -324,7 +352,9 @@ def compile_plans_md(plans_md_path: Path | str, *, phase: str | None = None) -> 
     path = Path(plans_md_path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"找不到 PLANS.md 文件：{path}")
-    text = path.read_text(encoding="utf-8")
+    raw_bytes = path.read_bytes()
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    text = raw_bytes.decode("utf-8")
     phases = parse_plans_markdown(text)
     selected = _select_phase(phases, phase)
 
@@ -350,7 +380,69 @@ def compile_plans_md(plans_md_path: Path | str, *, phase: str | None = None) -> 
         phases=tuple(p.title for p in phases),
         plan=plan,
         suggested_breakpoints=suggested_breakpoints,
+        sha256=sha256,
     )
+
+
+def inspect_plans_md_status(plans_md_path: Path | str, *, phase: str | None = None) -> dict[str, Any]:
+    """Inspect disk PLANS.md availability, SHA-256, and compile readiness without throwing on empty/error plans."""
+    path = Path(plans_md_path).expanduser()
+    if not path.is_file():
+        return {
+            "exists": False,
+            "state": "missing",
+            "sha256": None,
+            "mtime_ns": None,
+            "phase": None,
+            "phases": [],
+            "unit_count": 0,
+            "suggested_breakpoints": [],
+            "error": f"找不到 PLANS.md 文件：{path}",
+        }
+
+    raw_bytes = path.read_bytes()
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    mtime_ns = path.stat().st_mtime_ns
+    text = raw_bytes.decode("utf-8")
+    phase_titles = [line[3:].strip() for line in text.splitlines() if line.startswith("## ")]
+    if not phase_titles:
+        return {
+            "exists": True,
+            "state": "empty",
+            "sha256": sha256,
+            "mtime_ns": mtime_ns,
+            "phase": None,
+            "phases": [],
+            "unit_count": 0,
+            "suggested_breakpoints": [],
+            "error": None,
+        }
+
+    try:
+        compiled = compile_plans_md(path, phase=phase)
+        return {
+            "exists": True,
+            "state": "ready",
+            "sha256": compiled.sha256,
+            "mtime_ns": mtime_ns,
+            "phase": compiled.phase_title,
+            "phases": list(compiled.phases),
+            "unit_count": len(compiled.plan.units),
+            "suggested_breakpoints": list(compiled.suggested_breakpoints),
+            "error": None,
+        }
+    except PlanError as exc:
+        return {
+            "exists": True,
+            "state": "error",
+            "sha256": sha256,
+            "mtime_ns": mtime_ns,
+            "phase": None,
+            "phases": phase_titles,
+            "unit_count": 0,
+            "suggested_breakpoints": [],
+            "error": str(exc),
+        }
 
 
 def render_units_markdown(plan: ExecutionPlan) -> list[str]:
@@ -406,20 +498,13 @@ def _build_review_prompt(plans_md_path: Path, phase_title: str, diff: str, plan:
     )
 
 
-def sync_plan_to_plans_md(
-    plans_md_path: Path | str,
-    raw_plan: Any,
+def _render_sync_text(
+    path: Path,
+    original_text: str,
+    plan: ExecutionPlan,
     *,
-    phase: str | None = None,
-    dry_run: bool = False,
-) -> SyncResult:
-    """Sync a validated 8-key JSON plan back into the target phase's ### 执行单元 block."""
-    plan = validate_plan_mapping(raw_plan)
-    path = Path(plans_md_path).expanduser()
-    if not path.is_file():
-        raise FileNotFoundError(f"找不到 PLANS.md 文件：{path}")
-
-    original_text = path.read_text(encoding="utf-8")
+    phase: str | None,
+) -> tuple[ParsedPhase, str, str]:
     had_trailing_nl = original_text.endswith("\n")
     lines = original_text.splitlines()
     phases = parse_plans_markdown(original_text)
@@ -439,7 +524,6 @@ def sync_plan_to_plans_md(
         new_lines.extend(suffix)
 
     updated_text = "\n".join(new_lines) + ("\n" if had_trailing_nl or not new_lines else "\n")
-    changed = updated_text != original_text
     diff = "".join(
         difflib.unified_diff(
             original_text.splitlines(keepends=True),
@@ -448,9 +532,50 @@ def sync_plan_to_plans_md(
             tofile=f"b/{path.name}",
         )
     )
+    return selected, updated_text, diff
+
+
+def sync_plan_to_plans_md(
+    plans_md_path: Path | str,
+    raw_plan: Any,
+    *,
+    phase: str | None = None,
+    dry_run: bool = False,
+    expected_sha256: str | None = None,
+    force: bool = False,
+) -> SyncResult:
+    """Sync a validated 8-key JSON plan back into the target phase's ### 执行单元 block."""
+    plan = validate_plan_mapping(raw_plan)
+    path = Path(plans_md_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到 PLANS.md 文件：{path}")
+
+    original_bytes = path.read_bytes()
+    original_sha256 = hashlib.sha256(original_bytes).hexdigest()
+    original_text = original_bytes.decode("utf-8")
+
+    if not dry_run and expected_sha256 is not None and not force and original_sha256 != expected_sha256:
+        conflict_diff = ""
+        try:
+            _, _, conflict_diff = _render_sync_text(path, original_text, plan, phase=phase)
+        except PlanError:
+            conflict_diff = ""
+        raise PlansMdConflictError(
+            "磁盘上的 PLANS.md 已被外部修改（SHA-256 不一致），已暂停自动回写以防止覆盖。",
+            plans_md_path=path,
+            expected_sha256=expected_sha256,
+            current_sha256=original_sha256,
+            diff=conflict_diff,
+        )
+
+    selected, updated_text, diff = _render_sync_text(path, original_text, plan, phase=phase)
+    changed = updated_text != original_text
 
     if not dry_run and changed:
         _atomic_write_text(path, updated_text)
+        new_sha256 = compute_file_sha256(path)
+    else:
+        new_sha256 = original_sha256
 
     return SyncResult(
         plans_md_path=path,
@@ -462,6 +587,8 @@ def sync_plan_to_plans_md(
         updated_text=updated_text,
         sync_prompt=_build_sync_prompt(path, selected.title, diff),
         review_prompt=_build_review_prompt(path, selected.title, diff, plan),
+        previous_sha256=original_sha256,
+        new_sha256=new_sha256,
     )
 
 
@@ -485,4 +612,5 @@ def send_prompt_with_config(
         model=config.agy_model,
         dangerously_skip_permissions=config.dangerously_skip_permissions,
         print_timeout=config.print_timeout,
+        warn_after=config.agy_warn_after,
     )
