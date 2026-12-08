@@ -416,7 +416,7 @@ def _drive_run(
             )
             return state
 
-        if outcome in {"failed", "issue_detected"}:
+        if outcome in {"failed", "issue_detected", "timeout"}:
             state["status"] = "failed"
             state["next_unit_index"] = idx
             state["needs_state_confirmation"] = True

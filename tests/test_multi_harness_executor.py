@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,7 @@ from flowforge.config import FlowForgeConfig
 from flowforge.executor.cli import build_parser
 from flowforge.executor.engine import build_inspection_report, resume_run, start_run
 from flowforge.executor.state import RunStore, atomic_write_json, list_runs
+from flowforge.runners import run_harness_turn
 from flowforge.web.server import create_app
 
 
@@ -558,6 +560,49 @@ class MultiHarnessExecutorTests(unittest.TestCase):
         self.assertIsNone(legacy["thread_name"])
         rep = build_inspection_report("run-legacy-1", config=self.cfg)
         self.assertEqual(rep["harness"], "agy")
+
+    def test_non_agy_timeout_marks_run_failed_and_does_not_advance(self) -> None:
+        plan_path = self._write_plan_file(
+            "plan_timeout.json",
+            [
+                {
+                    "id": 1,
+                    "scope": None,
+                    "source_branch": None,
+                    "target_branch": None,
+                    "caption": "Slow step",
+                    "prompt": "HOLD_OPEN",
+                    "script": None,
+                    "note": None,
+                },
+                {
+                    "id": 2,
+                    "scope": None,
+                    "source_branch": None,
+                    "target_branch": None,
+                    "caption": "Second step",
+                    "prompt": "MUST_NOT_RUN",
+                    "script": None,
+                    "note": None,
+                },
+            ],
+        )
+        timeout_cfg = replace(self.cfg, print_timeout="0.3s")
+        st = start_run(
+            plan_path=plan_path,
+            project_root=self.proj_cwd,
+            conversation_id="agy-sid-1",
+            run_id="run-timeout-test",
+            harness="codex",
+            config=timeout_cfg,
+        )
+        self.assertEqual(st["status"], "failed")
+        self.assertEqual(st["last_outcome"], "failed")
+        self.assertEqual(st["next_unit_index"], 0)
+        self.assertTrue(st["needs_state_confirmation"])
+        calls = [json.loads(ln) for ln in self.calls_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["prompt"], "HOLD_OPEN")
 
 
 if __name__ == "__main__":

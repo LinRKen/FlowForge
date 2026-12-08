@@ -183,7 +183,7 @@ def run_streaming_cli(
     usage = st.get("usage")
 
     if timed_out.is_set():
-        outcome = "timeout"
+        outcome = "failed"
         error_text = error_text or f"{harness} 执行超时（{print_timeout}）。"
     elif rc in (-signal.SIGINT, -signal.SIGTERM, 130, 143):
         outcome = "interrupted_or_unknown"
