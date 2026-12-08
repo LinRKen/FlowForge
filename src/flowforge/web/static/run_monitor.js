@@ -1,4 +1,4 @@
-import { apiFetch, connectRunStream, esc } from "./api.js";
+import { apiFetch, connectRunStream, esc, harnessBadgeHtml, syncModelEffortSelects } from "./api.js";
 
 function statusBadge(status, active) {
   const label = active && status !== "running" ? `${status} (active)` : status;
@@ -20,6 +20,7 @@ export function createRunMonitor(container, ctx) {
     editingPlan: false,
     editDraft: null,
     editBreakpoints: new Set(),
+    tuiCmdByConv: new Map(),
   };
 
   function appendStreamLine(ev) {
@@ -56,6 +57,8 @@ export function createRunMonitor(container, ctx) {
       line = `[PAUSED] unit=#${ev.unit_id} reason=${ev.reason}`;
     } else if (t === "run_completed") {
       line = `[COMPLETED] 所有单元已完成`;
+    } else if (t === "harness_switched") {
+      line = `[HARNESS] 引擎已切换：${ev.old_harness || "?"} -> ${ev.new_harness || "?"} (session=${ev.new_conversation_id || "-"})`;
     } else {
       line = `[${t}] ${JSON.stringify(ev)}`;
     }
@@ -80,7 +83,7 @@ export function createRunMonitor(container, ctx) {
     state.closeStream = connectRunStream(runId, {
       onEvent(ev) {
         appendStreamLine(ev);
-        if (["unit_end", "pause", "run_completed", "run_aborted", "worker_done"].includes(ev.type)) {
+        if (["unit_end", "pause", "harness_switched", "run_completed", "run_aborted", "worker_done"].includes(ev.type)) {
           refreshSelected(true);
           loadRunsList();
         }
@@ -139,7 +142,10 @@ export function createRunMonitor(container, ctx) {
             <div class="mono" style="font-size:12px; overflow:hidden; text-overflow:ellipsis;">${esc(r.run_id)}</div>
             <div class="muted" style="overflow:hidden; text-overflow:ellipsis;">${esc(r.project_root)}</div>
           </div>
-          ${statusBadge(r.status, r.is_active)}
+          <div class="row" style="gap:4px; align-items:center;">
+            ${harnessBadgeHtml(r.harness || "agy")}
+            ${statusBadge(r.status, r.is_active)}
+          </div>
         </div>
       `)
       .join("");
@@ -337,8 +343,8 @@ export function createRunMonitor(container, ctx) {
             <strong>检查材料（只读，不会自动放行）</strong>
             <button id="btn-refresh-inspect" class="btn btn-sm" type="button">刷新实时仓库快照</button>
           </div>
-          ${unit ? `<div class="alert alert-ok">本步目标：#${esc(unit.id)} · ${esc(unit.caption)} | scope=${esc(unit.scope)} | ${esc(unit.source_branch)} → ${esc(unit.target_branch)}</div>` : `<p class="muted">尚无已执行单元</p>`}
-          ${ex ? `<div><div class="muted">实际执行 (${esc(ex.mode)})：</div><pre class="code-block">${esc(ex.script || ex.prompt)}</pre></div>` : ""}
+          ${unit ? `<div class="alert alert-ok">本步目标：#${esc(unit.id)} · ${esc(unit.caption)} | harness=${esc(ex?.harness || r.harness || "agy")} | scope=${esc(unit.scope)} | ${esc(unit.source_branch)} → ${esc(unit.target_branch)}</div>` : `<p class="muted">尚无已执行单元</p>`}
+          ${ex ? `<div><div class="muted">实际执行 (${esc(ex.mode)}${ex.harness ? ` · ${esc(ex.harness)}` : ""}${ex.model ? ` · ${esc(ex.model)}` : ""})：</div><pre class="code-block">${esc(ex.script || ex.prompt)}</pre></div>` : ""}
           ${rec ? `
             <div>
               <div class="muted">收到结果：outcome=${esc(rec.outcome)} | rc=${esc(rec.returncode)} | result_status=${esc(rec.result_status)} | soft_deny=${esc(rec.permission_denied_detected)}</div>
@@ -380,7 +386,7 @@ export function createRunMonitor(container, ctx) {
               <div class="row" style="justify-content:space-between;">
                 <div class="row">
                   <span class="mono">Turn #${esc(t.turn_index)}</span>
-                  <span class="badge badge-${esc(t.source)}">${esc(t.source)}</span>
+                  ${harnessBadgeHtml(t.origin_harness || t.source || "unknown")}
                   <span class="badge badge-pending">${esc(t.status)}</span>
                 </div>
                 <span class="muted mono">steps: [${esc((t.step_indices || []).join(", "))}]</span>
@@ -410,7 +416,13 @@ export function createRunMonitor(container, ctx) {
     const lockedCount = d.locked_count || 0;
     const active = Boolean(d.is_active || st.status === "running");
     const stoppedEditable = ["pending", "paused", "failed", "interrupted"].includes(st.status) && !active;
-    const tuiCmd = `cd ${meta.project_root} && agy --conversation ${meta.conversation_id}`;
+    const curHarness = String(meta.harness || "agy").trim().toLowerCase();
+    const raEnabled = Boolean(ctx.meta?.ra?.enabled);
+    const harnesses = Array.isArray(ctx.meta?.ra?.harnesses) && ctx.meta.ra.harnesses.length
+      ? ctx.meta.ra.harnesses
+      : ["agy"];
+    const fallbackTuiCmd = `cd ${meta.project_root} && ${curHarness} --conversation ${meta.conversation_id}`;
+    const cachedTuiCmd = state.tuiCmdByConv.get(meta.conversation_id) || fallbackTuiCmd;
 
     mainEl.innerHTML = `
       <div class="stack">
@@ -418,6 +430,7 @@ export function createRunMonitor(container, ctx) {
           <div class="panel-header">
             <div class="row">
               <h2 class="mono">${esc(d.run_id)}</h2>
+              ${harnessBadgeHtml(curHarness)}
               ${statusBadge(st.status, d.is_active)}
             </div>
             <div class="row">
@@ -426,8 +439,8 @@ export function createRunMonitor(container, ctx) {
             </div>
           </div>
           <div class="panel-body stack">
-            <div class="muted mono">项目：${esc(meta.project_root)} | 会话：${esc(meta.conversation_id)}</div>
-            <div class="muted mono">TUI 命令：${esc(tuiCmd)}</div>
+            <div class="muted mono">项目：${esc(meta.project_root)} | 引擎：${esc(curHarness)} | 会话：${esc(meta.conversation_id)}</div>
+            <div class="muted mono">TUI 命令：<span id="run-tui-cmd-text">${esc(cachedTuiCmd)}</span></div>
 
             <div class="row">
               ${active ? `
@@ -452,6 +465,25 @@ export function createRunMonitor(container, ctx) {
                       </label>
                     </div>
                   ` : ""}
+                  <div class="row" style="flex-wrap:wrap; gap:8px;">
+                    ${raEnabled ? `
+                    <label class="field-label" style="min-width:140px;">
+                      放行 Harness
+                      <select id="resume-harness" class="select">
+                        ${harnesses.map((h) => `<option value="${esc(h)}" ${h === curHarness ? "selected" : ""}>${esc(h)}</option>`).join("")}
+                      </select>
+                    </label>
+                    ` : ""}
+                    <label class="field-label" style="min-width:200px; flex:1;">
+                      模型覆盖（可选）
+                      <select id="resume-model" class="select"><option value="">默认配置</option></select>
+                    </label>
+                    <label id="resume-effort-wrap" class="field-label effort-wrap hidden" style="min-width:130px;">
+                      推理强度
+                      <select id="resume-effort" class="select"></select>
+                    </label>
+                  </div>
+                  <div id="resume-switch-hint" class="muted hidden" style="font-size:12px;"></div>
                   <div class="row">
                     <button id="btn-resume-next" class="btn btn-success resume-btn" type="button">放行下一单元 (next)</button>
                     <button id="btn-resume-rerun" class="btn btn-primary resume-btn" type="button">重跑当前单元 (rerun)</button>
@@ -497,12 +529,29 @@ export function createRunMonitor(container, ctx) {
     renderEditPlanBox(d);
     renderEvidence(d);
 
-    mainEl.querySelector("#btn-copy-tui").onclick = async () => {
+    const fetchLiveTuiCmd = async () => {
       try {
-        await navigator.clipboard.writeText(tuiCmd);
+        const res = await apiFetch(
+          `/api/conversations/${encodeURIComponent(meta.conversation_id)}/tui-cmd?harness=${encodeURIComponent(curHarness)}`
+        );
+        const cmdText = res.command || res.open_command || res.native_tui_command || fallbackTuiCmd;
+        state.tuiCmdByConv.set(meta.conversation_id, cmdText);
+        const span = mainEl.querySelector("#run-tui-cmd-text");
+        if (span) span.textContent = cmdText;
+        return cmdText;
+      } catch {
+        return cachedTuiCmd;
+      }
+    };
+    fetchLiveTuiCmd().catch(() => {});
+
+    mainEl.querySelector("#btn-copy-tui").onclick = async () => {
+      const cmdText = state.tuiCmdByConv.get(meta.conversation_id) || await fetchLiveTuiCmd();
+      try {
+        await navigator.clipboard.writeText(cmdText);
         ctx.toast("已复制原生 TUI 命令到剪贴板", "ok");
       } catch {
-        ctx.toast(tuiCmd, "ok");
+        ctx.toast(cmdText, "ok");
       }
     };
     mainEl.querySelector("#btn-refresh-run").onclick = () => refreshSelected(true);
@@ -542,7 +591,46 @@ export function createRunMonitor(container, ctx) {
     if (confirmCb) confirmCb.onchange = syncConfirm;
     syncConfirm();
 
+    const resumeHarnessSel = mainEl.querySelector("#resume-harness");
+    const resumeModelSel = mainEl.querySelector("#resume-model");
+    const resumeEffortWrap = mainEl.querySelector("#resume-effort-wrap");
+    const resumeEffortSel = mainEl.querySelector("#resume-effort");
+    const resumeSwitchHint = mainEl.querySelector("#resume-switch-hint");
+    const refreshResumeHarnessUi = async () => {
+      const targetH = resumeHarnessSel ? resumeHarnessSel.value : curHarness;
+      if (resumeSwitchHint) {
+        if (targetH !== curHarness) {
+          resumeSwitchHint.textContent = `放行前将自动把该 Run 从 ${curHarness} 切到 ${targetH} 并同步上下文。`;
+          resumeSwitchHint.classList.remove("hidden");
+        } else {
+          resumeSwitchHint.textContent = "";
+          resumeSwitchHint.classList.add("hidden");
+        }
+      }
+      if (resumeModelSel) {
+        await syncModelEffortSelects({
+          harness: targetH,
+          modelSelect: resumeModelSel,
+          effortSelect: resumeEffortSel,
+          effortWrap: resumeEffortWrap,
+          defaultLabel: "默认配置",
+          preferredEffort: targetH === curHarness ? (meta.effort ?? undefined) : undefined,
+        });
+      }
+    };
+    if (resumeHarnessSel) {
+      resumeHarnessSel.onchange = () => refreshResumeHarnessUi().catch(() => {});
+    }
+    if (stoppedEditable) {
+      refreshResumeHarnessUi().catch(() => {});
+    }
+
     const doResume = async (action, gotoId = null) => {
+      const targetH = resumeHarnessSel ? resumeHarnessSel.value : curHarness;
+      const chosenModel = resumeModelSel && resumeModelSel.value ? resumeModelSel.value : null;
+      const chosenEffort = resumeEffortSel && resumeEffortWrap && !resumeEffortWrap.classList.contains("hidden") && resumeEffortSel.value
+        ? resumeEffortSel.value
+        : null;
       try {
         await apiFetch(`/api/runs/${encodeURIComponent(d.run_id)}/resume`, {
           method: "POST",
@@ -550,9 +638,12 @@ export function createRunMonitor(container, ctx) {
             action,
             goto_unit_id: gotoId,
             confirm_state: Boolean(confirmCb && confirmCb.checked),
+            harness: targetH,
+            effort: chosenEffort,
+            ...(chosenModel ? { overrides: { model: chosenModel } } : {}),
           },
         });
-        ctx.toast(`已放行 (${action})`, "ok");
+        ctx.toast(`已放行 (${action}, ${targetH})`, "ok");
         await refreshSelected(false);
         await loadRunsList();
       } catch (err) {

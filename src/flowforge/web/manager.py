@@ -21,6 +21,7 @@ from flowforge.runners import run_harness_turn
 from flowforge.executor.engine import (
     ExecutorError,
     RunConflictError,
+    _resolve_run_target,
     abort_run,
     pause_run,
     resume_run,
@@ -28,6 +29,7 @@ from flowforge.executor.engine import (
 )
 from flowforge.executor.plan import load_plan, validate_plan_mapping
 from flowforge.executor.state import RunStore
+from flowforge.web.threads import resolve_thread_entry
 
 
 class RunManager:
@@ -237,15 +239,18 @@ class RunManager:
                 if conv_id in self._conv_active:
                     self._conv_active[conv_id]["pid"] = proc.pid
 
-    def _forward_plan_event(self, run_id: str, conv_id: str, ev: dict[str, Any]) -> None:
+    def _forward_plan_event(
+        self, run_id: str, conv_id: str, ev: dict[str, Any], *, harness: str = "agy"
+    ) -> None:
         if ev.get("type") == "unit_start":
             with self._lock:
                 slot = self._conv_active.get(conv_id)
                 if slot is not None:
                     slot["unit_id"] = ev.get("unit_id")
                     slot["caption"] = ev.get("caption")
-        self._publish(run_id, ev)
-        self._publish_conv(conv_id, {**ev, "source": "flowforge"})
+        payload = {"harness": ev.get("harness") or harness, **ev}
+        self._publish(run_id, payload)
+        self._publish_conv(conv_id, {**payload, "source": "flowforge"})
 
     def start_async(
         self,
@@ -255,6 +260,8 @@ class RunManager:
         conversation_id: str,
         pause_after: Sequence[int] = (),
         run_id: str | None = None,
+        harness: str | None = None,
+        effort: str | None = None,
         issue_exit_codes: Sequence[int] = (),
         overrides: dict[str, Any] | None = None,
     ) -> str:
@@ -277,59 +284,76 @@ class RunManager:
         ready = threading.Event()
         errors: list[BaseException] = []
 
-        def _on_event(ev: dict[str, Any]) -> None:
-            if not ready.is_set():
-                ready.set()
-            self._forward_plan_event(rid, conv_id, ev)
-
-        def _on_process(proc: subprocess.Popen[str] | None) -> None:
-            self._set_process(rid, proc)
-            self._set_conv_process(conv_id, proc)
-
-        def _worker() -> None:
-            try:
-                start_run(
-                    plan_path=resolved_plan,
-                    project_root=resolved_project,
-                    conversation_id=conv_id,
-                    pause_after=list(pause_after),
-                    run_id=rid,
-                    config=eff_cfg,
-                    issue_exit_codes=list(issue_exit_codes),
-                    on_event=_on_event,
-                    on_process=_on_process,
-                )
-            except BaseException as exc:
-                errors.append(exc)
-                err_ev = {"type": "runner_error", "run_id": rid, "error": str(exc)}
-                self._publish(rid, err_ev)
-                self._publish_conv(conv_id, {**err_ev, "source": "flowforge"})
-            finally:
-                ready.set()
-                self._set_process(rid, None)
-                self._set_conv_process(conv_id, None)
-                with self._lock:
-                    self._active_threads.pop(rid, None)
-                    self._conv_threads.pop(conv_id, None)
-                    self._conv_active.pop(conv_id, None)
-                    self._run_to_conv.pop(rid, None)
-                done_ev = {"type": "worker_done", "run_id": rid}
-                self._publish(rid, done_ev)
-                self._publish_conv(conv_id, {**done_ev, "source": "flowforge"})
-
         with self._lock:
             if rid in self._active_threads and self._active_threads[rid].is_alive():
                 raise RunConflictError(f"run {rid} 已在运行中。")
-            if self.is_conversation_active(conv_id):
+            pre_entry = resolve_thread_entry(eff_cfg.threads_file, conv_id)
+            if self.is_conversation_active(conv_id) or (pre_entry and self.is_thread_active(pre_entry)):
                 raise RunConflictError(f"会话 {conv_id} 正在执行中，请先等待完成或停止后再启动新任务。")
+            final_conv_id, eff_harness, resolved_entry = _resolve_run_target(
+                eff_cfg,
+                conversation_id=conv_id,
+                harness=harness,
+                thread_name=pre_entry["name"] if pre_entry else None,
+                allow_switch=True,
+            )
+            if self.is_conversation_active(final_conv_id):
+                raise RunConflictError(f"会话 {final_conv_id} 正在执行中，请先等待完成或停止后再启动新任务。")
+            resolved_tname = resolved_entry["name"] if resolved_entry else None
+
+            def _on_event(ev: dict[str, Any]) -> None:
+                if not ready.is_set():
+                    ready.set()
+                self._forward_plan_event(rid, final_conv_id, ev, harness=eff_harness)
+
+            def _on_process(proc: subprocess.Popen[str] | None) -> None:
+                self._set_process(rid, proc)
+                self._set_conv_process(final_conv_id, proc)
+
+            def _worker() -> None:
+                try:
+                    start_run(
+                        plan_path=resolved_plan,
+                        project_root=resolved_project,
+                        conversation_id=final_conv_id,
+                        pause_after=list(pause_after),
+                        run_id=rid,
+                        harness=eff_harness,
+                        effort=effort,
+                        thread_name=resolved_tname,
+                        config=eff_cfg,
+                        issue_exit_codes=list(issue_exit_codes),
+                        on_event=_on_event,
+                        on_process=_on_process,
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+                    err_ev = {"type": "runner_error", "run_id": rid, "harness": eff_harness, "error": str(exc)}
+                    self._publish(rid, err_ev)
+                    self._publish_conv(final_conv_id, {**err_ev, "source": "flowforge"})
+                finally:
+                    ready.set()
+                    self._set_process(rid, None)
+                    self._set_conv_process(final_conv_id, None)
+                    with self._lock:
+                        self._active_threads.pop(rid, None)
+                        self._conv_threads.pop(final_conv_id, None)
+                        self._conv_active.pop(final_conv_id, None)
+                        self._run_to_conv.pop(rid, None)
+                    done_ev = {"type": "worker_done", "run_id": rid, "harness": eff_harness}
+                    self._publish(rid, done_ev)
+                    self._publish_conv(final_conv_id, {**done_ev, "source": "flowforge"})
+
             thread = threading.Thread(target=_worker, name=f"ffa-run-{rid}", daemon=True)
             self._active_threads[rid] = thread
-            self._conv_threads[conv_id] = thread
-            self._run_to_conv[rid] = conv_id
-            self._conv_active[conv_id] = {
+            self._conv_threads[final_conv_id] = thread
+            self._run_to_conv[rid] = final_conv_id
+            self._conv_active[final_conv_id] = {
                 "kind": "plan_run",
                 "id": rid,
-                "conversation_id": conv_id,
+                "conversation_id": final_conv_id,
+                "harness": eff_harness,
+                "thread_name": resolved_tname,
                 "cwd": str(resolved_project),
                 "started_at": datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
                 "pid": None,
@@ -354,6 +378,8 @@ class RunManager:
         goto_unit_id: int | None = None,
         confirm_state: bool = False,
         pause_after: Sequence[int] | None = None,
+        harness: str | None = None,
+        effort: str | None = None,
         issue_exit_codes: Sequence[int] = (),
         overrides: dict[str, Any] | None = None,
     ) -> str:
@@ -383,62 +409,81 @@ class RunManager:
             for bp_id in pause_after:
                 plan.index_of_id(bp_id)
 
+        old_harness = str(meta.get("harness") or "agy").strip().lower()
+        target_harness = (harness or old_harness).strip().lower()
+        eff_effort = effort if effort is not None else meta.get("effort")
         ready = threading.Event()
         errors: list[BaseException] = []
-
-        def _on_event(ev: dict[str, Any]) -> None:
-            if not ready.is_set():
-                ready.set()
-            self._forward_plan_event(run_id, conv_id, ev)
-
-        def _on_process(proc: subprocess.Popen[str] | None) -> None:
-            self._set_process(run_id, proc)
-            self._set_conv_process(conv_id, proc)
-
-        def _worker() -> None:
-            try:
-                resume_run(
-                    run_id,
-                    action=action,
-                    goto_unit_id=goto_unit_id,
-                    confirm_state=confirm_state,
-                    pause_after=list(pause_after) if pause_after is not None else None,
-                    config=eff_cfg,
-                    issue_exit_codes=list(issue_exit_codes),
-                    on_event=_on_event,
-                    on_process=_on_process,
-                )
-            except BaseException as exc:
-                errors.append(exc)
-                err_ev = {"type": "runner_error", "run_id": run_id, "error": str(exc)}
-                self._publish(run_id, err_ev)
-                self._publish_conv(conv_id, {**err_ev, "source": "flowforge"})
-            finally:
-                ready.set()
-                self._set_process(run_id, None)
-                self._set_conv_process(conv_id, None)
-                with self._lock:
-                    self._active_threads.pop(run_id, None)
-                    self._conv_threads.pop(conv_id, None)
-                    self._conv_active.pop(conv_id, None)
-                    self._run_to_conv.pop(run_id, None)
-                done_ev = {"type": "worker_done", "run_id": run_id}
-                self._publish(run_id, done_ev)
-                self._publish_conv(conv_id, {**done_ev, "source": "flowforge"})
 
         with self._lock:
             if self.is_active(run_id):
                 raise RunConflictError(f"run {run_id} 正在运行中。")
-            if self.is_conversation_active(conv_id):
+            pre_entry = resolve_thread_entry(eff_cfg.threads_file, meta.get("thread_name") or conv_id)
+            if self.is_conversation_active(conv_id) or (pre_entry and self.is_thread_active(pre_entry)):
                 raise RunConflictError(f"会话 {conv_id} 正在执行中，请先等待完成或停止后再继续放行。")
+            final_conv_id, eff_harness, resolved_entry = _resolve_run_target(
+                eff_cfg,
+                conversation_id=conv_id,
+                harness=target_harness,
+                thread_name=meta.get("thread_name") or (pre_entry["name"] if pre_entry else None),
+                allow_switch=True,
+            )
+            if self.is_conversation_active(final_conv_id):
+                raise RunConflictError(f"会话 {final_conv_id} 正在执行中，请先等待完成或停止后再继续放行。")
+            resolved_tname = resolved_entry["name"] if resolved_entry else meta.get("thread_name")
+
+            def _on_event(ev: dict[str, Any]) -> None:
+                if not ready.is_set():
+                    ready.set()
+                self._forward_plan_event(run_id, final_conv_id, ev, harness=eff_harness)
+
+            def _on_process(proc: subprocess.Popen[str] | None) -> None:
+                self._set_process(run_id, proc)
+                self._set_conv_process(final_conv_id, proc)
+
+            def _worker() -> None:
+                try:
+                    resume_run(
+                        run_id,
+                        action=action,
+                        goto_unit_id=goto_unit_id,
+                        confirm_state=confirm_state,
+                        pause_after=list(pause_after) if pause_after is not None else None,
+                        harness=eff_harness,
+                        effort=eff_effort,
+                        config=eff_cfg,
+                        issue_exit_codes=list(issue_exit_codes),
+                        on_event=_on_event,
+                        on_process=_on_process,
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+                    err_ev = {"type": "runner_error", "run_id": run_id, "harness": eff_harness, "error": str(exc)}
+                    self._publish(run_id, err_ev)
+                    self._publish_conv(final_conv_id, {**err_ev, "source": "flowforge"})
+                finally:
+                    ready.set()
+                    self._set_process(run_id, None)
+                    self._set_conv_process(final_conv_id, None)
+                    with self._lock:
+                        self._active_threads.pop(run_id, None)
+                        self._conv_threads.pop(final_conv_id, None)
+                        self._conv_active.pop(final_conv_id, None)
+                        self._run_to_conv.pop(run_id, None)
+                    done_ev = {"type": "worker_done", "run_id": run_id, "harness": eff_harness}
+                    self._publish(run_id, done_ev)
+                    self._publish_conv(final_conv_id, {**done_ev, "source": "flowforge"})
+
             thread = threading.Thread(target=_worker, name=f"ffa-resume-{run_id}", daemon=True)
             self._active_threads[run_id] = thread
-            self._conv_threads[conv_id] = thread
-            self._run_to_conv[run_id] = conv_id
-            self._conv_active[conv_id] = {
+            self._conv_threads[final_conv_id] = thread
+            self._run_to_conv[run_id] = final_conv_id
+            self._conv_active[final_conv_id] = {
                 "kind": "plan_run",
                 "id": run_id,
-                "conversation_id": conv_id,
+                "conversation_id": final_conv_id,
+                "harness": eff_harness,
+                "thread_name": resolved_tname,
                 "cwd": meta.get("project_root"),
                 "started_at": datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
                 "pid": None,
@@ -611,6 +656,124 @@ class RunManager:
                 raise err
             raise RuntimeError(str(err))
         return turn_id
+
+    def run_review_turn(
+        self,
+        *,
+        conversation_id: str,
+        cwd: Path,
+        prompt: str,
+        harness: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a synchronous read-only (mode='plan') review turn under thread mutex with Ra sync."""
+        merged_overrides = dict(overrides or {})
+        merged_overrides["mode"] = "plan"
+        merged_overrides["dangerously_skip_permissions"] = False
+        if model is not None:
+            merged_overrides["model"] = model
+        eff_cfg = self._effective_config(merged_overrides)
+        conv_id = validate_conversation_id(conversation_id)
+        resolved_cwd = Path(cwd).expanduser().resolve()
+        if not resolved_cwd.is_dir():
+            raise ExecutorError(f"目标项目目录不存在：{resolved_cwd}")
+
+        review_id = f"review-{uuid4().hex[:8]}"
+        with self._lock:
+            pre_entry = resolve_thread_entry(eff_cfg.threads_file, conv_id)
+            if self.is_conversation_active(conv_id) or (pre_entry and self.is_thread_active(pre_entry)):
+                raise RunConflictError(f"会话 {conv_id} 正在执行中，请先停机后再发送评审。")
+            final_conv_id, eff_harness, resolved_entry = _resolve_run_target(
+                eff_cfg,
+                conversation_id=conv_id,
+                harness=harness,
+                thread_name=pre_entry["name"] if pre_entry else None,
+                allow_switch=True,
+            )
+            if self.is_conversation_active(final_conv_id):
+                raise RunConflictError(f"会话 {final_conv_id} 正在执行中，请先停机后再发送评审。")
+            resolved_tname = resolved_entry["name"] if resolved_entry else None
+            self._conv_active[final_conv_id] = {
+                "kind": "plan_review",
+                "id": review_id,
+                "conversation_id": final_conv_id,
+                "harness": eff_harness,
+                "thread_name": resolved_tname,
+                "cwd": str(resolved_cwd),
+                "started_at": datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
+                "pid": None,
+            }
+
+        try:
+            self._publish_conv(
+                final_conv_id,
+                {
+                    "type": "chat_start",
+                    "turn_id": review_id,
+                    "source": "plan_review",
+                    "harness": eff_harness,
+                    "thread_name": resolved_tname,
+                    "prompt": prompt,
+                    "cwd": str(resolved_cwd),
+                },
+            )
+            res = run_harness_turn(
+                eff_harness,
+                prompt,
+                conversation_id=final_conv_id,
+                cwd=resolved_cwd,
+                config=eff_cfg,
+                thread_entry=resolved_entry,
+                mode="plan",
+                model=eff_cfg.agy_model,
+                effort=effort,
+                dangerously_skip_permissions=False,
+                print_timeout=eff_cfg.print_timeout,
+                warn_after=eff_cfg.agy_warn_after,
+                on_process=lambda proc: self._set_conv_process(final_conv_id, proc),
+            )
+            if resolved_tname and is_ra_enabled(eff_cfg) and res.outcome == "completed":
+                try:
+                    ra_sync_thread(eff_cfg, resolved_tname, from_harness=eff_harness)
+                except Exception:
+                    pass
+            self._publish_conv(
+                final_conv_id,
+                {
+                    "type": "chat_end",
+                    "turn_id": review_id,
+                    "source": "plan_review",
+                    "harness": eff_harness,
+                    "thread_name": resolved_tname,
+                    "outcome": res.outcome,
+                    "returncode": res.returncode,
+                    "response_text": res.response_text,
+                    "error": res.error,
+                    "duration_seconds": res.duration_seconds,
+                },
+            )
+            return {
+                "harness": eff_harness,
+                "conversation_id": final_conv_id,
+                "outcome": res.outcome,
+                "response_text": res.response_text,
+                "error": res.error,
+            }
+        finally:
+            self._set_conv_process(final_conv_id, None)
+            with self._lock:
+                self._conv_active.pop(final_conv_id, None)
+            self._publish_conv(
+                final_conv_id,
+                {
+                    "type": "worker_done",
+                    "turn_id": review_id,
+                    "source": "plan_review",
+                    "harness": eff_harness,
+                },
+            )
 
     def request_soft_pause(self, run_id: str, *, reason: str | None = None) -> Path:
         store = RunStore(self.config.runs_dir, run_id)

@@ -1,4 +1,4 @@
-import { apiFetch, esc } from "./api.js";
+import { allThreadSessionIds, apiFetch, esc, harnessBadgeHtml, syncModelEffortSelects } from "./api.js";
 
 function createDefaultUnit(id = 1) {
   return {
@@ -33,9 +33,11 @@ export function createPlanStudio(container, ctx) {
     isVisible: false,
     plans: [],
     projectPlans: [],
+    allThreads: [],
     projectPlansError: null,
     activeConversations: {},
     latestRunByConv: new Map(),
+    latestRunByThread: new Map(),
     runningPlanNames: new Set(),
     lastRenderedRunningUnitId: null,
     templates: [],
@@ -112,11 +114,36 @@ export function createPlanStudio(container, ctx) {
     state.rawText = JSON.stringify(state.plan, null, 2);
   }
 
+  function findActiveSlotForThread(threadObj) {
+    if (!threadObj) return null;
+    for (const sid of allThreadSessionIds(threadObj)) {
+      const slot = state.activeConversations[sid];
+      if (slot && slot.active) return slot;
+    }
+    if (threadObj.name) {
+      for (const slot of Object.values(state.activeConversations)) {
+        if (slot && slot.active && slot.thread_name === threadObj.name) return slot;
+      }
+    }
+    return null;
+  }
+
+  function findLatestRunForThread(threadObj) {
+    if (!threadObj) return null;
+    if (threadObj.name && state.latestRunByThread.has(threadObj.name)) {
+      return state.latestRunByThread.get(threadObj.name);
+    }
+    for (const sid of allThreadSessionIds(threadObj)) {
+      if (state.latestRunByConv.has(sid)) return state.latestRunByConv.get(sid);
+    }
+    return null;
+  }
+
   function renderProjectListOnly() {
     const heading = container.querySelector("#studio-projects-heading");
     if (heading) {
       const runningCount = state.projectPlans.filter((item) => {
-        const rt = state.activeConversations[item.conversation_id];
+        const rt = findActiveSlotForThread(item);
         return Boolean(rt && rt.active && rt.kind === "plan_run");
       }).length;
       heading.innerHTML = runningCount > 0
@@ -136,8 +163,8 @@ export function createPlanStudio(container, ctx) {
     box.innerHTML = state.projectPlans
       .map((item) => {
         const st = item.status || {};
-        const rt = item.conversation_id ? state.activeConversations[item.conversation_id] : null;
-        const latestRun = item.conversation_id ? state.latestRunByConv.get(item.conversation_id) : null;
+        const rt = findActiveSlotForThread(item);
+        const latestRun = findLatestRunForThread(item);
         const isPlanRunning = Boolean(rt && rt.active && rt.kind === "plan_run");
         const isChatBusy = Boolean(rt && rt.active && rt.kind !== "plan_run");
         const isActive = state.linkedPlansMdPath === item.plans_md;
@@ -162,7 +189,7 @@ export function createPlanStudio(container, ctx) {
           const unitLabel = rt.unit_id != null ? ` #${esc(rt.unit_id)}` : "";
           runtimeBadge = `<span class="badge badge-running">执行中${unitLabel}</span>`;
         } else if (isChatBusy) {
-          runtimeBadge = `<span class="badge badge-running">对话中</span>`;
+          runtimeBadge = `<span class="badge badge-running">${rt.kind === "plan_review" ? "评审中" : "对话中"}</span>`;
         } else if (latestRun && latestRun.status === "paused") {
           runtimeBadge = `<span class="badge badge-paused">已暂停</span>`;
         } else if (latestRun && latestRun.status === "failed") {
@@ -177,6 +204,7 @@ export function createPlanStudio(container, ctx) {
                 ${isPlanRunning || isChatBusy ? `<span class="status-dot busy"></span>` : ""}
                 ${item.group ? `<span class="badge badge-unknown">${esc(item.group)}</span>` : ""}
                 <strong style="font-size:13px; word-break:break-word;">${esc(item.name)}</strong>
+                ${harnessBadgeHtml(item.active_harness || "agy")}
               </div>
               <div class="muted" style="font-size:11px; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(subLine)}">${esc(subLine)}</div>
             </div>
@@ -604,40 +632,53 @@ export function createPlanStudio(container, ctx) {
     ]);
     if (threadsData) {
       state.activeConversations = threadsData.active_conversations || {};
+      state.allThreads = threadsData.threads || [];
       const nextNames = new Set();
-      for (const th of threadsData.threads || []) {
-        const rt = state.activeConversations[th.conversation_id];
+      for (const th of state.allThreads) {
+        const rt = findActiveSlotForThread(th);
         if (rt && rt.active && rt.kind === "plan_run" && th.name) {
           nextNames.add(`${th.name}.json`);
         }
       }
       state.runningPlanNames = nextNames;
       if (state.linkedPlansMdPath && !state.linkedConvId) {
-        const matched = (threadsData.threads || []).find((th) => th.plans_md === state.linkedPlansMdPath);
+        const matched = state.allThreads.find((th) => th.plans_md === state.linkedPlansMdPath);
         if (matched) state.linkedConvId = matched.conversation_id;
       }
     }
     if (runsData && Array.isArray(runsData.items)) {
       const latestMap = new Map();
+      const latestThreadMap = new Map();
       for (const r of runsData.items) {
         if (r.conversation_id && !latestMap.has(r.conversation_id)) {
           latestMap.set(r.conversation_id, r);
         }
+        if (r.thread_name && !latestThreadMap.has(r.thread_name)) {
+          latestThreadMap.set(r.thread_name, r);
+        }
       }
       state.latestRunByConv = latestMap;
+      state.latestRunByThread = latestThreadMap;
     }
   }
 
   function getLinkedActiveRun() {
-    let convId = state.linkedConvId;
-    if (!convId && state.linkedPlansMdPath) {
-      const p = state.projectPlans.find((x) => x.plans_md === state.linkedPlansMdPath);
-      if (p) convId = p.conversation_id;
+    let matchedThread = null;
+    if (state.linkedPlansMdPath) {
+      matchedThread = state.allThreads.find((x) => x.plans_md === state.linkedPlansMdPath)
+        || state.projectPlans.find((x) => x.plans_md === state.linkedPlansMdPath)
+        || null;
     }
-    if (!convId && state.activeSource.kind === "builtin" && state.activeSource.name) {
-      const p = state.projectPlans.find((x) => `${x.name}.json` === state.activeSource.name);
-      if (p) convId = p.conversation_id;
+    if (!matchedThread && state.activeSource.kind === "builtin" && state.activeSource.name) {
+      matchedThread = state.allThreads.find((x) => `${x.name}.json` === state.activeSource.name)
+        || state.projectPlans.find((x) => `${x.name}.json` === state.activeSource.name)
+        || null;
     }
+    if (matchedThread) {
+      const slot = findActiveSlotForThread(matchedThread);
+      if (slot && slot.active && slot.kind === "plan_run") return slot;
+    }
+    const convId = state.linkedConvId || matchedThread?.conversation_id;
     if (!convId) return null;
     const rt = state.activeConversations[convId];
     return rt && rt.active && rt.kind === "plan_run" ? rt : null;
@@ -661,6 +702,7 @@ export function createPlanStudio(container, ctx) {
         <div class="row" style="gap:8px; min-width:0;">
           <span class="status-dot busy"></span>
           <strong>该计划正在执行中</strong>
+          ${harnessBadgeHtml(activeRun.harness || "")}
           <span class="badge badge-running">${unitInfo}</span>
           <span class="muted mono" style="font-size:11px;">${esc(activeRun.id)}</span>
         </div>
@@ -827,28 +869,34 @@ export function createPlanStudio(container, ctx) {
     }
     if (!saved) return;
 
-    const [regThreads, convData, modelData] = await Promise.all([
+    const [regThreads, convData] = await Promise.all([
       fetchRegisteredThreads(),
       apiFetch("/api/agy/conversations").catch(() => ({ items: [] })),
-      apiFetch("/api/agy/models").catch(() => ({ items: [] })),
     ]);
 
     const matchedThread = state.linkedPlansMdPath
       ? regThreads.find((t) => t.plans_md === state.linkedPlansMdPath) || null
       : null;
 
+    const raEnabled = Boolean(ctx.meta?.ra?.enabled);
+    const harnesses = Array.isArray(ctx.meta?.ra?.harnesses) && ctx.meta.ra.harnesses.length
+      ? ctx.meta.ra.harnesses
+      : ["agy"];
+    const defaultHarness = matchedThread?.active_harness || "agy";
+
     const threadOpts = regThreads
       .map((t) => {
         const prefix = t.group ? `[${t.group}] ` : "";
+        const hBadge = t.active_harness ? ` [${t.active_harness}]` : "";
         const selected = matchedThread && t.conversation_id === matchedThread.conversation_id ? "selected" : "";
-        return `<option value="${esc(t.conversation_id)}" ${selected}>${esc(prefix + t.name)} · ${esc(t.conversation_id.slice(0, 8))}</option>`;
+        return `<option value="${esc(t.conversation_id)}" ${selected}>${esc(prefix + t.name + hBadge)} · ${esc(t.conversation_id.slice(0, 8))}</option>`;
       })
+      .join("");
+    const harnessOpts = harnesses
+      .map((h) => `<option value="${esc(h)}" ${h === defaultHarness ? "selected" : ""}>${esc(h)}</option>`)
       .join("");
     const convOpts = (convData.items || [])
       .map((c) => `<option value="${esc(c.id)}">${esc(c.id.slice(0, 8))} · ${esc(c.status)} · ${esc(c.title || "(untitled)")}</option>`)
-      .join("");
-    const modelOpts = (modelData.items || [])
-      .map((m) => `<option value="${esc(m.slug)}">${esc(m.label)} (${esc(m.slug)})</option>`)
       .join("");
     const bpDefault = Array.from(state.breakpoints).sort((a, b) => a - b).join(", ");
 
@@ -857,7 +905,7 @@ export function createPlanStudio(container, ctx) {
         <div class="alert alert-ok mono">计划：${esc(saved.path)}</div>
         ${regThreads.length ? `
         <label class="field-label">
-          快速选择已登记项目（自动填充目标项目路径与 conversation_id）
+          快速选择已登记项目（自动填充目标项目路径、Harness 与 conversation_id）
           <select id="launch-thread-select" class="select">
             <option value="">-- 选择已登记项目线程 --</option>
             ${threadOpts}
@@ -868,7 +916,20 @@ export function createPlanStudio(container, ctx) {
           目标项目路径（WSL2 目录，例如 /tmp/ffa-demo-project）
           <input id="launch-project" class="input mono" type="text" required value="${esc(matchedThread?.cwd || "")}" placeholder="/home/lrk/..." />
         </label>
-        <label class="field-label">
+        ${raEnabled ? `
+        <div class="row">
+          <label class="field-label" style="flex:1;">
+            执行 Harness
+            <select id="launch-harness" class="select">${harnessOpts}</select>
+          </label>
+          <label id="launch-effort-wrap" class="field-label effort-wrap hidden" style="flex:1;">
+            推理强度 (Effort)
+            <select id="launch-effort" class="select"></select>
+          </label>
+        </div>
+        <div id="launch-switch-hint" class="alert alert-warn hidden" style="font-size:12px;"></div>
+        ` : ""}
+        <label id="launch-conv-select-wrap" class="field-label ${defaultHarness !== "agy" ? "hidden" : ""}">
           选择已有 agy 会话（优先接力讨论上下文）
           <select id="launch-conv-select" class="select">
             <option value="">-- 从列表选择或下方手动输入 --</option>
@@ -893,7 +954,7 @@ export function createPlanStudio(container, ctx) {
           <label class="field-label" style="flex:1;">
             执行模式 (--mode)
             <select id="launch-mode" class="select">
-              <option value="">默认配置 (${esc(ctx.meta?.agy?.mode || "agy default")})</option>
+              <option value="">默认配置 (${esc(ctx.meta?.agy?.mode || "auto")})</option>
               <option value="auto">auto</option>
               <option value="accept-edits">accept-edits</option>
               <option value="plan">plan</option>
@@ -902,8 +963,7 @@ export function createPlanStudio(container, ctx) {
           <label class="field-label" style="flex:1;">
             模型 (--model)
             <select id="launch-model" class="select">
-              <option value="">默认配置 (${esc(ctx.meta?.agy?.model || "agy default")})</option>
-              ${modelOpts}
+              <option value="">默认配置</option>
             </select>
           </label>
         </div>
@@ -919,20 +979,78 @@ export function createPlanStudio(container, ctx) {
 
     const threadSel = document.getElementById("launch-thread-select");
     const projInp = document.getElementById("launch-project");
+    const harnessSel = document.getElementById("launch-harness");
+    const effortWrap = document.getElementById("launch-effort-wrap");
+    const effortSel = document.getElementById("launch-effort");
+    const switchHintEl = document.getElementById("launch-switch-hint");
+    const convSelectWrap = document.getElementById("launch-conv-select-wrap");
     const sel = document.getElementById("launch-conv-select");
     const inp = document.getElementById("launch-conv-id");
+    const modelSel = document.getElementById("launch-model");
+
+    const findCurrentThread = () => {
+      if (threadSel && threadSel.value) {
+        const hit = regThreads.find((t) => t.conversation_id === threadSel.value);
+        if (hit) return hit;
+      }
+      const cid = inp.value.trim();
+      return regThreads.find((t) => allThreadSessionIds(t).has(cid)) || null;
+    };
+
+    const refreshLaunchHarnessUi = async () => {
+      const h = harnessSel ? harnessSel.value : "agy";
+      const curTh = findCurrentThread();
+      if (convSelectWrap) {
+        convSelectWrap.classList.toggle("hidden", h !== "agy");
+      }
+      if (switchHintEl) {
+        if (curTh && curTh.active_harness && h !== curTh.active_harness) {
+          switchHintEl.textContent = `启动前将自动把线程 ${curTh.name} 从 ${curTh.active_harness} 切到 ${h} 并同步历史上下文。`;
+          switchHintEl.classList.remove("hidden");
+        } else {
+          switchHintEl.textContent = "";
+          switchHintEl.classList.add("hidden");
+        }
+      }
+      await syncModelEffortSelects({
+        harness: h,
+        modelSelect: modelSel,
+        effortSelect: effortSel,
+        effortWrap,
+        defaultLabel: "默认配置",
+      });
+    };
+
     if (threadSel) {
       threadSel.onchange = () => {
         const picked = regThreads.find((t) => t.conversation_id === threadSel.value);
         if (picked) {
           projInp.value = picked.cwd || "";
           inp.value = picked.conversation_id || "";
+          if (harnessSel && picked.active_harness) {
+            harnessSel.value = picked.active_harness;
+          }
+          refreshLaunchHarnessUi().catch(() => {});
         }
+      };
+    }
+    if (harnessSel) {
+      harnessSel.onchange = () => {
+        const curTh = findCurrentThread();
+        const h = harnessSel.value;
+        const boundSid = curTh?.bindings?.[h]?.session_id;
+        if (boundSid) {
+          inp.value = boundSid;
+        } else if (curTh?.conversation_id) {
+          inp.value = curTh.conversation_id;
+        }
+        refreshLaunchHarnessUi().catch(() => {});
       };
     }
     sel.onchange = () => {
       if (sel.value) inp.value = sel.value;
     };
+    refreshLaunchHarnessUi().catch(() => {});
 
     document.getElementById("launch-run-form").onsubmit = async (e) => {
       e.preventDefault();
@@ -940,22 +1058,28 @@ export function createPlanStudio(container, ctx) {
       const pauseAfter = bpRaw
         ? bpRaw.split(",").map((s) => Number(s.trim())).filter((n) => Number.isInteger(n))
         : [];
+      const chosenHarness = harnessSel ? harnessSel.value : "agy";
+      const chosenEffort = effortSel && effortWrap && !effortWrap.classList.contains("hidden")
+        ? (effortSel.value || null)
+        : null;
       const payload = {
         ...(saved.source_kind === "builtin" ? { plan_name: saved.name } : { plan_path: saved.path }),
         project_root: projInp.value.trim(),
         conversation_id: inp.value.trim(),
         pause_after: pauseAfter,
         run_id: document.getElementById("launch-run-id").value.trim() || null,
+        harness: chosenHarness,
+        effort: chosenEffort,
         overrides: {
           mode: document.getElementById("launch-mode").value || null,
-          model: document.getElementById("launch-model").value || null,
+          model: modelSel.value || null,
           dangerously_skip_permissions: document.getElementById("launch-skip-perms").checked,
         },
       };
       try {
         const res = await apiFetch("/api/runs/start", { method: "POST", body: payload });
         ctx.closeModal();
-        ctx.toast(`已启动 Run：${res.run_id}`, "ok");
+        ctx.toast(`已启动 Run (${res.harness || chosenHarness})：${res.run_id}`, "ok");
         ctx.openRunInMonitor(res.run_id);
       } catch (err) {
         ctx.toast(err.message, "err");
@@ -1065,13 +1189,23 @@ export function createPlanStudio(container, ctx) {
     const matchedThread = regThreads.find((t) => t.plans_md === defaultMd) || null;
     const defaultProj = matchedThread?.cwd || (defaultMd.includes("/") ? defaultMd.slice(0, defaultMd.lastIndexOf("/")) : "");
 
+    const raEnabled = Boolean(ctx.meta?.ra?.enabled);
+    const harnesses = Array.isArray(ctx.meta?.ra?.harnesses) && ctx.meta.ra.harnesses.length
+      ? ctx.meta.ra.harnesses
+      : ["agy"];
+    const defaultReviewHarness = matchedThread?.active_harness || "agy";
+
     const planThreads = regThreads.filter((t) => Boolean(t.plans_md));
     const threadOpts = planThreads
       .map((t) => {
         const prefix = t.group ? `[${t.group}] ` : "";
+        const hBadge = t.active_harness ? ` [${t.active_harness}]` : "";
         const selected = matchedThread && t.conversation_id === matchedThread.conversation_id ? "selected" : "";
-        return `<option value="${esc(t.conversation_id)}" ${selected}>${esc(prefix + t.name)} · ${esc(t.conversation_id.slice(0, 8))}</option>`;
+        return `<option value="${esc(t.conversation_id)}" ${selected}>${esc(prefix + t.name + hBadge)} · ${esc(t.conversation_id.slice(0, 8))}</option>`;
       })
+      .join("");
+    const harnessOpts = harnesses
+      .map((h) => `<option value="${esc(h)}" ${h === defaultReviewHarness ? "selected" : ""}>${esc(h)}</option>`)
       .join("");
     const convOpts = (convData.items || [])
       .map((c) => `<option value="${esc(c.id)}">${esc(c.id.slice(0, 8))} · ${esc(c.status)} · ${esc(c.title || "(untitled)")}</option>`)
@@ -1081,7 +1215,7 @@ export function createPlanStudio(container, ctx) {
       <div class="stack">
         ${planThreads.length ? `
         <label class="field-label">
-          快速选择已登记项目（自动填充 PLANS.md / 工作目录 / conversation_id）
+          快速选择已登记项目（自动填充 PLANS.md / 工作目录 / Harness / conversation_id）
           <select id="sync-thread-select" class="select">
             <option value="">-- 选择已登记项目线程 --</option>
             ${threadOpts}
@@ -1102,8 +1236,24 @@ export function createPlanStudio(container, ctx) {
             <input id="sync-md-project" class="input mono" type="text" value="${esc(defaultProj)}" placeholder="默认取 PLANS.md 所在目录" />
           </label>
         </div>
-        <label class="field-label">
-          项目线程 agy 会话（仅点击「发给项目线程评审」时需要）
+        ${raEnabled ? `
+        <div class="row">
+          <label class="field-label" style="flex:1;">
+            评审 Harness（只读 plan 模式）
+            <select id="sync-harness" class="select">${harnessOpts}</select>
+          </label>
+          <label class="field-label" style="flex:1;">
+            评审模型
+            <select id="sync-model" class="select"><option value="">默认配置</option></select>
+          </label>
+          <label id="sync-effort-wrap" class="field-label effort-wrap hidden" style="flex:1;">
+            推理强度
+            <select id="sync-effort" class="select"></select>
+          </label>
+        </div>
+        ` : ""}
+        <label id="sync-conv-select-wrap" class="field-label ${defaultReviewHarness !== "agy" ? "hidden" : ""}">
+          项目线程 agy 会话（仅点击「发给项目线程评审」且使用 agy 时可选）
           <select id="sync-conv-select" class="select">
             <option value="">-- 从列表选择或下方手动输入 --</option>
             ${convOpts}
@@ -1112,7 +1262,7 @@ export function createPlanStudio(container, ctx) {
         <input id="sync-conv-id" class="input mono" type="text" value="${esc(matchedThread?.conversation_id || "")}" placeholder="conversation_id（可选）" />
         <div class="row" style="justify-content:flex-end; flex-wrap:wrap; gap:8px;">
           <button id="btn-md-diff" class="btn" type="button">预览 Diff</button>
-          <button id="btn-md-review" class="btn" type="button">发给项目线程评审</button>
+          <button id="btn-md-review" class="btn" type="button">发给项目线程评审 (只读)</button>
           <button id="btn-md-write" class="btn btn-primary" type="button">回写 PLANS.md</button>
         </div>
         <div id="sync-md-status" class="muted" style="font-size:12px;"></div>
@@ -1127,12 +1277,31 @@ export function createPlanStudio(container, ctx) {
     const pathEl = document.getElementById("sync-md-path");
     const phaseEl = document.getElementById("sync-md-phase");
     const projEl = document.getElementById("sync-md-project");
+    const syncHarnessSel = document.getElementById("sync-harness");
+    const syncModelSel = document.getElementById("sync-model");
+    const syncEffortWrap = document.getElementById("sync-effort-wrap");
+    const syncEffortSel = document.getElementById("sync-effort");
+    const syncConvWrap = document.getElementById("sync-conv-select-wrap");
     const selEl = document.getElementById("sync-conv-select");
     const convEl = document.getElementById("sync-conv-id");
     const statusEl = document.getElementById("sync-md-status");
     const outEl = document.getElementById("sync-md-output");
     const copyRow = document.getElementById("sync-copy-row");
     let lastSyncPrompt = "";
+
+    const refreshReviewHarnessUi = async () => {
+      const h = syncHarnessSel ? syncHarnessSel.value : "agy";
+      if (syncConvWrap) syncConvWrap.classList.toggle("hidden", h !== "agy");
+      if (syncModelSel) {
+        await syncModelEffortSelects({
+          harness: h,
+          modelSelect: syncModelSel,
+          effortSelect: syncEffortSel,
+          effortWrap: syncEffortWrap,
+          defaultLabel: "默认配置",
+        });
+      }
+    };
 
     if (threadSel) {
       threadSel.onchange = () => {
@@ -1141,12 +1310,27 @@ export function createPlanStudio(container, ctx) {
           pathEl.value = picked.plans_md || "";
           projEl.value = picked.cwd || "";
           convEl.value = picked.conversation_id || "";
+          if (syncHarnessSel && picked.active_harness) {
+            syncHarnessSel.value = picked.active_harness;
+          }
+          refreshReviewHarnessUi().catch(() => {});
         }
+      };
+    }
+    if (syncHarnessSel) {
+      syncHarnessSel.onchange = () => {
+        const cid = convEl.value.trim();
+        const curTh = regThreads.find((t) => allThreadSessionIds(t).has(cid));
+        const h = syncHarnessSel.value;
+        const boundSid = curTh?.bindings?.[h]?.session_id;
+        if (boundSid) convEl.value = boundSid;
+        refreshReviewHarnessUi().catch(() => {});
       };
     }
     selEl.onchange = () => {
       if (selEl.value) convEl.value = selEl.value;
     };
+    refreshReviewHarnessUi().catch(() => {});
     pathEl.onchange = () => {
       const p = pathEl.value.trim();
       if (p.includes("/") && !projEl.value.trim()) {
@@ -1237,11 +1421,16 @@ export function createPlanStudio(container, ctx) {
             raw: state.plan,
             conversation_id: convId,
             project_root: projEl.value.trim() || null,
+            harness: syncHarnessSel ? syncHarnessSel.value : null,
+            model: syncModelSel && syncModelSel.value ? syncModelSel.value : null,
+            effort: syncEffortSel && syncEffortWrap && !syncEffortWrap.classList.contains("hidden") && syncEffortSel.value
+              ? syncEffortSel.value
+              : null,
             send: true,
           },
         });
         showOutput(
-          `评审完成（outcome=${res.outcome}）`,
+          `评审完成 (${res.harness || "agy"}, outcome=${res.outcome})`,
           res.response_text || res.error || "(无输出)"
         );
       } catch (err) {
@@ -1341,7 +1530,7 @@ export function createPlanStudio(container, ctx) {
         <div class="row" style="justify-content:space-between;">
           <div class="row">
             <span class="muted">执行方式（严格二选一）：</span>
-            <label class="row"><input type="radio" name="u-kind" value="prompt" ${isPrompt ? "checked" : ""} /> prompt (agy)</label>
+            <label class="row"><input type="radio" name="u-kind" value="prompt" ${isPrompt ? "checked" : ""} /> prompt (Agent)</label>
             <label class="row"><input type="radio" name="u-kind" value="script" ${!isPrompt ? "checked" : ""} /> script (bash)</label>
           </div>
           ${isPrompt ? `
@@ -1353,10 +1542,10 @@ export function createPlanStudio(container, ctx) {
             <button id="btn-insert-tpl" class="btn btn-sm" type="button">插入</button>
           </div>` : ""}
         </div>
-        ${tplTag ? `<div class="alert alert-ok" style="font-size:12px;">执行时自动渲染 <code>${esc(tplTag)}</code> 并附带 scope/分支/note 发送给 agy 直接提交（仅需草拟时在 note 写明「仅草拟不执行」）。</div>` : ""}
+        ${tplTag ? `<div class="alert alert-ok" style="font-size:12px;">执行时自动渲染 <code>${esc(tplTag)}</code> 并附带 scope/分支/note 发送给当前 Agent 直接提交（仅需草拟时在 note 写明「仅草拟不执行」）。</div>` : ""}
 
         <label class="field-label">
-          ${isPrompt ? "prompt（发送给 agy 的完整文本，绝不注入追踪标记）" : "script（完整 Bash 命令行）"}
+          ${isPrompt ? "prompt（发送给 Agent 的完整文本，绝不注入追踪标记）" : "script（完整 Bash 命令行）"}
           <textarea id="f-body" class="textarea">${esc(isPrompt ? (u.prompt || "") : (u.script || ""))}</textarea>
         </label>
 
@@ -1452,7 +1641,7 @@ export function createPlanStudio(container, ctx) {
         const typeBadge = isPrompt
           ? `<span class="badge badge-prompt">prompt</span>`
           : tplTag
-            ? `<span class="badge badge-tpl">模板→agy · ${esc(tplTag)}</span>`
+            ? `<span class="badge badge-tpl">模板→Agent · ${esc(tplTag)}</span>`
             : `<span class="badge badge-script">script</span>`;
         return `
           <div class="unit-card ${idx === state.selectedIdx ? "active" : ""} ${isUnitRunning ? "unit-running" : ""}" draggable="true" data-idx="${idx}">

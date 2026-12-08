@@ -65,6 +65,9 @@ class RunStore:
         plan_source_path: Path,
         plan_raw: dict[str, Any],
         breakpoints: list[int],
+        harness: str = "agy",
+        thread_name: str | None = None,
+        effort: str | None = None,
         timezone: ZoneInfo = LOG_TIMEZONE,
     ) -> None:
         if self.run_dir.exists():
@@ -77,6 +80,9 @@ class RunStore:
                 "run_id": self.run_id,
                 "project_root": str(project_root.resolve()),
                 "conversation_id": conversation_id,
+                "harness": (harness or "agy").strip().lower(),
+                "thread_name": thread_name,
+                "effort": effort,
                 "plan_source_path": str(plan_source_path.resolve()),
                 "created_at": now,
             },
@@ -100,6 +106,12 @@ class RunStore:
 
     def read_meta(self) -> dict[str, Any]:
         return read_json(self.meta_path)
+
+    def update_meta(self, patch: dict[str, Any]) -> dict[str, Any]:
+        meta = self.read_meta()
+        updated = {**meta, **patch}
+        atomic_write_json(self.meta_path, updated)
+        return updated
 
     def read_state(self) -> dict[str, Any]:
         return read_json(self.state_path)
@@ -209,6 +221,8 @@ def list_runs(
                 "run_id": meta.get("run_id"),
                 "project_root": meta.get("project_root"),
                 "conversation_id": meta.get("conversation_id"),
+                "harness": meta.get("harness") or "agy",
+                "thread_name": meta.get("thread_name"),
                 "status": state.get("status"),
                 "last_unit_id": state.get("last_unit_id"),
                 "next_unit_index": state.get("next_unit_index"),

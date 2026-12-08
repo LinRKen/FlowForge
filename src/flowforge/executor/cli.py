@@ -55,6 +55,8 @@ def _parse_exit_codes(raw: str | None) -> list[int]:
 
 
 def _add_agy_override_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--harness", default=None, help="目标 Harness（默认沿用线程当前激活 Harness 或 agy）。")
+    parser.add_argument("--effort", default=None, help="推理强度覆写（如 Codex 支持 low/medium/high/xhigh）。")
     parser.add_argument("--agy", dest="agy_executable", default=None, help="覆盖配置中的 agy 可执行文件。")
     parser.add_argument(
         "--mode",
@@ -173,6 +175,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 conversation_id=args.conversation,
                 pause_after=_parse_pause_after(args.pause_after),
                 run_id=args.run_id,
+                harness=args.harness,
+                effort=args.effort,
                 config=effective_cfg,
                 issue_exit_codes=_parse_exit_codes(args.issue_exit_codes),
             )
@@ -216,6 +220,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 goto_unit_id=args.goto,
                 confirm_state=args.confirm_state,
                 pause_after=pause_list,
+                harness=args.harness,
+                effort=args.effort,
                 config=effective_cfg,
                 issue_exit_codes=_parse_exit_codes(args.issue_exit_codes),
             )

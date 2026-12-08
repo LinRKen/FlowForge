@@ -14,7 +14,6 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from flowforge.agy.ids import validate_conversation_id
-from flowforge.agy.runner import run_prompt
 from flowforge.config import FlowForgeConfig, load_config
 from flowforge.defaults import REPOSITORY_ROOT
 from flowforge.executor.plan import ExecutionPlan, PlanUnit, load_plan, validate_plan_mapping
@@ -23,8 +22,58 @@ from flowforge.executor.reality import capture_reality
 from flowforge.executor.state import RunStore, atomic_write_json
 from flowforge.interfaces.logs import InterfaceError
 from flowforge.interfaces.turns import load_conversation_turns
+from flowforge.ra_bridge import (
+    is_ra_enabled,
+    load_canonical_turns_as_ffa,
+    switch_thread as ra_switch_thread,
+    sync_thread as ra_sync_thread,
+)
+from flowforge.runners import run_harness_turn
 
 EDITABLE_RUN_STATUSES = frozenset({"pending", "paused", "failed", "interrupted"})
+
+
+def _lookup_thread_entry(config: FlowForgeConfig, identifier: str | None) -> dict[str, Any] | None:
+    if not identifier or config.threads_file is None:
+        return None
+    from flowforge.web.threads import resolve_thread_entry
+
+    return resolve_thread_entry(config.threads_file, str(identifier))
+
+
+def _resolve_run_target(
+    config: FlowForgeConfig,
+    *,
+    conversation_id: str,
+    harness: str | None = None,
+    thread_name: str | None = None,
+    allow_switch: bool = True,
+) -> tuple[str, str, dict[str, Any] | None]:
+    conv_id = validate_conversation_id(conversation_id)
+    entry = _lookup_thread_entry(config, thread_name or conv_id)
+    if entry and is_ra_enabled(config):
+        current_harness = str(entry.get("active_harness") or "agy").strip().lower()
+        target_harness = (harness or current_harness or "agy").strip().lower()
+        if target_harness != current_harness:
+            if not allow_switch:
+                raise ExecutorError(
+                    f"线程 {entry['name']} 当前激活 Harness 为 {current_harness}，与目标 {target_harness} 不一致。"
+                )
+            sw = ra_switch_thread(config, entry["name"], target_harness, eager=False)
+            refreshed = _lookup_thread_entry(config, entry["name"])
+            if refreshed is not None:
+                entry = refreshed
+            elif isinstance(sw.get("thread"), dict):
+                entry = sw["thread"]
+        bindings = entry.get("bindings") if isinstance(entry.get("bindings"), dict) else {}
+        target_binding = bindings.get(target_harness) if isinstance(bindings, dict) else None
+        resolved_sid = (
+            target_binding.get("session_id")
+            if isinstance(target_binding, dict) and target_binding.get("session_id")
+            else entry.get("conversation_id")
+        )
+        return validate_conversation_id(str(resolved_sid or conv_id)), target_harness, entry
+    return conv_id, (harness or "agy").strip().lower(), entry
 
 
 class ExecutorError(ValueError):
@@ -196,6 +245,9 @@ def _drive_run(
     meta = store.read_meta()
     project_root = Path(meta["project_root"])
     conversation_id = meta["conversation_id"]
+    eff_harness = str(meta.get("harness") or "agy").strip().lower()
+    thread_name = meta.get("thread_name")
+    effort = meta.get("effort")
     tz = config.timezone
 
     while True:
@@ -225,7 +277,11 @@ def _drive_run(
 
         state["status"] = "running"
         store.write_state(state, timezone=tz)
-        store.append_event("unit_start", {"unit_id": unit.id, "unit_index": idx}, timezone=tz)
+        store.append_event(
+            "unit_start",
+            {"unit_id": unit.id, "unit_index": idx, "harness": eff_harness},
+            timezone=tz,
+        )
         _emit(
             on_event,
             {
@@ -235,6 +291,7 @@ def _drive_run(
                 "unit_index": idx,
                 "caption": unit.caption,
                 "mode": unit_mode,
+                "harness": eff_harness,
                 "prompt": effective_prompt,
                 "script": unit.script,
             },
@@ -251,29 +308,43 @@ def _drive_run(
                         "type": "stream_event",
                         "run_id": store.run_id,
                         "unit_id": unit.id,
+                        "harness": eff_harness,
                         "payload": ev,
                     },
                 )
 
-            agy_res = run_prompt(
+            thread_entry = _lookup_thread_entry(config, thread_name or conversation_id)
+            agy_res = run_harness_turn(
+                eff_harness,
                 effective_prompt,
                 conversation_id=conversation_id,
                 cwd=project_root,
-                agy_executable=config.agy_executable,
-                log_dir=config.protocol_log_dir,
-                timezone=tz,
+                config=config,
+                thread_entry=thread_entry,
                 mode=config.agy_mode,
                 model=config.agy_model,
+                effort=effort,
                 dangerously_skip_permissions=config.dangerously_skip_permissions,
                 print_timeout=config.print_timeout,
                 warn_after=config.agy_warn_after,
                 on_event=_forward_agy if on_event is not None else None,
                 on_process=on_process,
             )
+            sync_error: str | None = None
+            if agy_res.outcome == "completed" and thread_name and is_ra_enabled(config):
+                try:
+                    ra_sync_thread(config, str(thread_name), from_harness=eff_harness)
+                except Exception as exc:
+                    sync_error = str(exc)
             exec_record: dict[str, Any] = {
                 "mode": unit_mode,
+                "harness": eff_harness,
+                "model": config.agy_model,
+                "effort": effort,
+                "conversation_id": conversation_id,
                 "prompt": effective_prompt,
                 **({"script": unit.script, "template": tpl_resolved[0]} if tpl_resolved is not None else {}),
+                **({"sync_error": sync_error} if sync_error else {}),
                 **agy_res.as_dict(),
             }
             outcome = agy_res.outcome
@@ -428,6 +499,9 @@ def start_run(
     conversation_id: str,
     pause_after: Sequence[int] = (),
     run_id: str | None = None,
+    harness: str | None = None,
+    effort: str | None = None,
+    thread_name: str | None = None,
     config: FlowForgeConfig | None = None,
     issue_exit_codes: Sequence[int] = (),
     on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -435,7 +509,14 @@ def start_run(
 ) -> dict[str, Any]:
     """Initialize a new run ledger and execute sequentially until completion or stop."""
     cfg = config or load_config()
-    conv_id = validate_conversation_id(conversation_id)
+    conv_id, eff_harness, entry = _resolve_run_target(
+        cfg,
+        conversation_id=conversation_id,
+        harness=harness,
+        thread_name=thread_name,
+        allow_switch=True,
+    )
+    resolved_thread_name = entry["name"] if entry else thread_name
     resolved_project = Path(project_root).expanduser().resolve()
     if not resolved_project.is_dir():
         raise ExecutorError(f"目标项目目录不存在：{resolved_project}")
@@ -453,11 +534,20 @@ def start_run(
         plan_source_path=resolved_plan_path,
         plan_raw=plan.raw,
         breakpoints=list(dict.fromkeys(pause_after)),
+        harness=eff_harness,
+        thread_name=resolved_thread_name,
+        effort=effort,
         timezone=cfg.timezone,
     )
     store.append_event(
         "run_started",
-        {"project_root": str(resolved_project), "conversation_id": conv_id, "breakpoints": list(pause_after)},
+        {
+            "project_root": str(resolved_project),
+            "conversation_id": conv_id,
+            "harness": eff_harness,
+            "thread_name": resolved_thread_name,
+            "breakpoints": list(pause_after),
+        },
         timezone=cfg.timezone,
     )
     return _drive_run(
@@ -567,6 +657,8 @@ def resume_run(
     goto_unit_id: int | None = None,
     confirm_state: bool = False,
     pause_after: Sequence[int] | None = None,
+    harness: str | None = None,
+    effort: str | None = None,
     config: FlowForgeConfig | None = None,
     issue_exit_codes: Sequence[int] = (),
     on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -621,6 +713,45 @@ def resume_run(
 
     state["next_unit_index"] = target_idx
     state["needs_state_confirmation"] = False
+
+    old_harness = str(meta.get("harness") or "agy").strip().lower()
+    old_conv_id = str(meta["conversation_id"])
+    old_effort = meta.get("effort")
+    req_harness = (harness or old_harness).strip().lower()
+    req_effort = effort if effort is not None else old_effort
+    new_conv_id, resolved_harness, entry = _resolve_run_target(
+        cfg,
+        conversation_id=old_conv_id,
+        harness=req_harness,
+        thread_name=meta.get("thread_name"),
+        allow_switch=True,
+    )
+    resolved_tname = entry["name"] if entry else meta.get("thread_name")
+    if (
+        resolved_harness != old_harness
+        or new_conv_id != old_conv_id
+        or req_effort != old_effort
+        or resolved_tname != meta.get("thread_name")
+    ):
+        meta = store.update_meta(
+            {
+                "harness": resolved_harness,
+                "conversation_id": new_conv_id,
+                "effort": req_effort,
+                "thread_name": resolved_tname,
+            }
+        )
+    if resolved_harness != old_harness:
+        sw_payload = {
+            "run_id": store.run_id,
+            "old_harness": old_harness,
+            "new_harness": resolved_harness,
+            "old_conversation_id": old_conv_id,
+            "new_conversation_id": new_conv_id,
+        }
+        store.append_event("harness_switched", sw_payload, timezone=cfg.timezone)
+        _emit(on_event, {"type": "harness_switched", **sw_payload})
+
     store.write_state(state, timezone=cfg.timezone)
     store.append_event(
         "resume",
@@ -629,6 +760,8 @@ def resume_run(
             "goto_unit_id": goto_unit_id,
             "target_unit_index": target_idx,
             "confirm_state": confirm_state,
+            "harness": resolved_harness,
+            "effort": req_effort,
         },
         timezone=cfg.timezone,
     )
@@ -680,15 +813,20 @@ def build_inspection_report(
     next_unit = plan.units[next_idx].as_dict() if 0 <= next_idx < len(plan.units) else None
 
     recent_turns: list[dict[str, Any]] = []
-    try:
-        turns = load_conversation_turns(
-            conversation_id,
-            agy_data_dir=cfg.agy_data_dir,
-            log_dir=cfg.protocol_log_dir,
-        )
-        recent_turns = [t.as_dict() for t in turns[-3:]]
-    except InterfaceError:
-        recent_turns = []
+    thread_entry = _lookup_thread_entry(cfg, meta.get("thread_name") or conversation_id)
+    ledger_raw = thread_entry.get("ledger_file") if isinstance(thread_entry, dict) else None
+    if is_ra_enabled(cfg) and isinstance(ledger_raw, str) and ledger_raw and Path(ledger_raw).is_file():
+        recent_turns = load_canonical_turns_as_ffa(Path(ledger_raw), conversation_id)[-3:]
+    else:
+        try:
+            turns = load_conversation_turns(
+                conversation_id,
+                agy_data_dir=cfg.agy_data_dir,
+                log_dir=cfg.protocol_log_dir,
+            )
+            recent_turns = [t.as_dict() for t in turns[-3:]]
+        except InterfaceError:
+            recent_turns = []
 
     reality_current = capture_reality(project_root, timezone=cfg.timezone)
 
@@ -697,6 +835,8 @@ def build_inspection_report(
         "run_id": store.run_id,
         "status": state.get("status"),
         "conversation_id": conversation_id,
+        "harness": meta.get("harness") or "agy",
+        "thread_name": meta.get("thread_name"),
         "project_root": str(project_root),
         "needs_state_confirmation": state.get("needs_state_confirmation"),
         "breakpoints": state.get("breakpoints"),
@@ -704,6 +844,10 @@ def build_inspection_report(
         "attempt": attempt_data.get("attempt") if attempt_data else None,
         "executed": {
             "mode": exec_info.get("mode"),
+            "harness": exec_info.get("harness") or meta.get("harness") or "agy",
+            "model": exec_info.get("model"),
+            "effort": exec_info.get("effort"),
+            "conversation_id": exec_info.get("conversation_id") or conversation_id,
             "prompt": exec_info.get("prompt"),
             "script": exec_info.get("script"),
             "command": exec_info.get("command"),

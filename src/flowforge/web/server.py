@@ -440,6 +440,11 @@ def create_app(
             raise RunConflictError(
                 f"会话 {conv_id} 正在执行中，请先停机后再发送评审。"
             )
+        entry = resolve_thread_entry(cfg.threads_file, conv_id)
+        if entry and run_manager.is_thread_active(entry):
+            raise RunConflictError(
+                f"线程 {entry['name']} 正在执行中，请先停机后再发送评审。"
+            )
         for item in list_runs(cfg.runs_dir):
             rid = item.get("run_id")
             if rid and run_manager.is_active(str(rid)) and item.get("conversation_id") == conv_id:
@@ -457,14 +462,30 @@ def create_app(
         if not project_dir.is_dir():
             raise ValueError(f"目标项目目录不存在：{project_dir}")
 
+        harness_raw = body.get("harness")
+        if harness_raw is not None and not isinstance(harness_raw, str):
+            raise ValueError("harness 必须为字符串或 null。")
+        model_raw = body.get("model")
+        if model_raw is not None and not isinstance(model_raw, str):
+            raise ValueError("model 必须为字符串或 null。")
+        effort_raw = body.get("effort")
+        if effort_raw is not None and not isinstance(effort_raw, str):
+            raise ValueError("effort 必须为字符串或 null。")
+        overrides = body.get("overrides")
+        if overrides is not None and not isinstance(overrides, dict):
+            raise ValueError("overrides 必须是对象。")
+
         loop = asyncio.get_running_loop()
         turn = await loop.run_in_executor(
             None,
-            lambda: send_prompt_with_config(
-                cfg,
+            lambda: run_manager.run_review_turn(
                 conversation_id=conv_id,
                 cwd=project_dir,
                 prompt=res.review_prompt,
+                harness=(harness_raw.strip() or None) if isinstance(harness_raw, str) else None,
+                model=(model_raw.strip() or None) if isinstance(model_raw, str) else None,
+                effort=(effort_raw.strip() or None) if isinstance(effort_raw, str) else None,
+                overrides=overrides,
             ),
         )
         return web.json_response(
@@ -475,10 +496,11 @@ def create_app(
                 "diff": res.diff,
                 "review_prompt": res.review_prompt,
                 "sent": True,
-                "conversation_id": conv_id,
-                "outcome": turn.outcome,
-                "response_text": turn.response_text,
-                "error": turn.error,
+                "harness": turn.get("harness") or "agy",
+                "conversation_id": turn.get("conversation_id") or conv_id,
+                "outcome": turn.get("outcome"),
+                "response_text": turn.get("response_text"),
+                "error": turn.get("error"),
             }
         )
 
@@ -522,6 +544,12 @@ def create_app(
         overrides = body.get("overrides")
         if overrides is not None and not isinstance(overrides, dict):
             raise ValueError("overrides 必须是对象。")
+        harness_raw = body.get("harness")
+        if harness_raw is not None and not isinstance(harness_raw, str):
+            raise ValueError("harness 必须是字符串或 null。")
+        effort_raw = body.get("effort")
+        if effort_raw is not None and not isinstance(effort_raw, str):
+            raise ValueError("effort 必须是字符串或 null。")
 
         rid = run_manager.start_async(
             plan_path=resolved_plan,
@@ -529,13 +557,18 @@ def create_app(
             conversation_id=conv_id.strip(),
             pause_after=pause_after,
             run_id=body.get("run_id"),
+            harness=(harness_raw.strip() or None) if isinstance(harness_raw, str) else None,
+            effort=(effort_raw.strip() or None) if isinstance(effort_raw, str) else None,
             issue_exit_codes=issue_codes,
             overrides=overrides,
         )
         store = RunStore(cfg.runs_dir, rid)
+        meta = store.read_meta() if store.exists() else {}
         return web.json_response(
             {
                 "run_id": rid,
+                "harness": meta.get("harness") or (harness_raw.strip() if isinstance(harness_raw, str) and harness_raw.strip() else "agy"),
+                "conversation_id": meta.get("conversation_id") or conv_id.strip(),
                 "is_active": run_manager.is_active(rid),
                 "state": store.read_state() if store.exists() else None,
             }
@@ -589,6 +622,17 @@ def create_app(
         store = _get_store(request.match_info["run_id"])
         meta = store.read_meta()
         conv_id = meta["conversation_id"]
+        entry = resolve_thread_entry(cfg.threads_file, meta.get("thread_name") or conv_id)
+        ledger_raw = entry.get("ledger_file") if isinstance(entry, dict) else None
+        if is_ra_enabled(cfg) and isinstance(ledger_raw, str) and ledger_raw and Path(ledger_raw).is_file():
+            return web.json_response(
+                {
+                    "conversation_id": conv_id,
+                    "source": "canonical_ledger",
+                    "items": load_canonical_turns_as_ffa(Path(ledger_raw), conv_id),
+                    "error": None,
+                }
+            )
         try:
             turns = load_conversation_turns(
                 conv_id,
@@ -596,11 +640,21 @@ def create_app(
                 log_dir=cfg.protocol_log_dir,
             )
             return web.json_response(
-                {"conversation_id": conv_id, "items": [t.as_dict() for t in turns], "error": None}
+                {
+                    "conversation_id": conv_id,
+                    "source": "agy_transcript",
+                    "items": [t.as_dict() for t in turns],
+                    "error": None,
+                }
             )
         except InterfaceError as exc:
             return web.json_response(
-                {"conversation_id": conv_id, "items": [], "error": str(exc)}
+                {
+                    "conversation_id": conv_id,
+                    "source": "agy_transcript",
+                    "items": [],
+                    "error": str(exc),
+                }
             )
 
     async def handle_run_stream(request: web.Request) -> web.StreamResponse:
@@ -674,6 +728,14 @@ def create_app(
         confirm_state = bool(body.get("confirm_state", False))
         issue_codes = body.get("issue_exit_codes") or []
         overrides = body.get("overrides")
+        if overrides is not None and not isinstance(overrides, dict):
+            raise ValueError("overrides 必须是对象。")
+        harness_raw = body.get("harness")
+        if harness_raw is not None and not isinstance(harness_raw, str):
+            raise ValueError("harness 必须是字符串或 null。")
+        effort_raw = body.get("effort")
+        if effort_raw is not None and not isinstance(effort_raw, str):
+            raise ValueError("effort 必须是字符串或 null。")
 
         run_manager.resume_async(
             store.run_id,
@@ -681,12 +743,17 @@ def create_app(
             goto_unit_id=goto_id,
             confirm_state=confirm_state,
             pause_after=pause_after,
+            harness=(harness_raw.strip() or None) if isinstance(harness_raw, str) else None,
+            effort=(effort_raw.strip() or None) if isinstance(effort_raw, str) else None,
             issue_exit_codes=issue_codes,
             overrides=overrides,
         )
+        meta_after = store.read_meta()
         return web.json_response(
             {
                 "run_id": store.run_id,
+                "harness": meta_after.get("harness") or "agy",
+                "conversation_id": meta_after.get("conversation_id"),
                 "is_active": run_manager.is_active(store.run_id),
                 "state": store.read_state(),
             }
