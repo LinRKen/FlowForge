@@ -211,6 +211,8 @@ def run_streaming_cli(
         outcome = "failed"
         if not error_text:
             error_text = (stderr_text.strip() or f"{harness} 退出码 {rc}")[:500]
+    elif error_text:
+        outcome = "failed"
     else:
         outcome = "completed"
 

@@ -628,6 +628,115 @@ class MultiHarnessExecutorTests(unittest.TestCase):
             self.assertGreater(w.get("elapsed_seconds", 0), 0)
             self.assertIn("超过警告阈值 0.3s", w.get("message", ""))
 
+    def test_stream_json_error_with_zero_exit_code_marks_failed(self) -> None:
+        fake_codex_err = self.root / "fake_codex_err.py"
+        fake_codex_err.write_text(
+            f"#!{sys.executable}\n"
+            "import json\n"
+            "print(json.dumps({'type': 'error', 'message': 'upstream quota exceeded'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake_codex_err.chmod(fake_codex_err.stat().st_mode | stat.S_IXUSR)
+
+        fake_claude_err = self.root / "fake_claude_err.py"
+        fake_claude_err.write_text(
+            f"#!{sys.executable}\n"
+            "import json\n"
+            "print(json.dumps({'type': 'result', 'is_error': True, 'result': 'credit limit'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake_claude_err.chmod(fake_claude_err.stat().st_mode | stat.S_IXUSR)
+
+        err_harnesses = self.admin_dir / "harnesses_err.json"
+        err_harnesses.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "workspace_root": str(self.ws),
+                    "threads_file": str(self.threads_file),
+                    "ledgers_dir": str(self.ledger.parent),
+                    "default_harness": "agy",
+                    "profiles": {
+                        "agy": {"driver": "agy", "binary": str(self.fake_agy)},
+                        "codex": {
+                            "driver": "codex",
+                            "binary": str(fake_codex_err),
+                            "codex_home": str(self.codex_home),
+                        },
+                        "claude": {
+                            "driver": "claude_code",
+                            "binary": str(fake_claude_err),
+                            "claude_home": str(self.root / "claude_home"),
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        err_cfg = replace(self.cfg, ra_harness_config=err_harnesses)
+
+        res_codex = run_harness_turn(
+            "codex",
+            "trigger error",
+            conversation_id="019d0000-0000-7000-8000-000000000001",
+            cwd=self.proj_cwd,
+            config=err_cfg,
+            mode="auto",
+        )
+        self.assertEqual(res_codex.returncode, 0)
+        self.assertEqual(res_codex.outcome, "failed")
+        self.assertEqual(res_codex.error, "upstream quota exceeded")
+
+        res_claude = run_harness_turn(
+            "claude",
+            "trigger error",
+            conversation_id="claude-sid-1",
+            cwd=self.proj_cwd,
+            config=err_cfg,
+            mode="auto",
+        )
+        self.assertEqual(res_claude.returncode, 0)
+        self.assertEqual(res_claude.outcome, "failed")
+        self.assertEqual(res_claude.error, "credit limit")
+
+        plan_path = self._write_plan_file(
+            "plan_err_rc0.json",
+            [
+                {
+                    "id": 1,
+                    "scope": None,
+                    "source_branch": None,
+                    "target_branch": None,
+                    "caption": "Err step",
+                    "prompt": "ERR_STEP",
+                    "script": None,
+                    "note": None,
+                },
+                {
+                    "id": 2,
+                    "scope": None,
+                    "source_branch": None,
+                    "target_branch": None,
+                    "caption": "Must skip",
+                    "prompt": "MUST_SKIP",
+                    "script": None,
+                    "note": None,
+                },
+            ],
+        )
+        st = start_run(
+            plan_path=plan_path,
+            project_root=self.proj_cwd,
+            conversation_id="agy-sid-1",
+            run_id="run-err-rc0",
+            harness="codex",
+            config=err_cfg,
+        )
+        self.assertEqual(st["status"], "failed")
+        self.assertEqual(st["last_outcome"], "failed")
+        self.assertEqual(st["next_unit_index"], 0)
+        self.assertFalse(self.sync_log.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
