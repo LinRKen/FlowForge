@@ -1,4 +1,4 @@
-import { allThreadSessionIds, apiFetch, esc, harnessBadgeHtml, syncModelEffortSelects } from "./api.js";
+import { allThreadSessionIds, apiFetch, esc, harnessBadgeHtml, readModelEffortSelection, syncModelEffortSelects } from "./api.js";
 
 function createDefaultUnit(id = 1) {
   return {
@@ -29,6 +29,26 @@ async function fetchRegisteredThreads() {
 }
 
 export function createPlanStudio(container, ctx) {
+  const STUDIO_STATE_KEY = "ffa.studio.selection_v1";
+
+  function saveStudioSelection(sel) {
+    try {
+      localStorage.setItem(STUDIO_STATE_KEY, JSON.stringify(sel));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function readStudioSelection() {
+    try {
+      const raw = localStorage.getItem(STUDIO_STATE_KEY);
+      const obj = raw ? JSON.parse(raw) : null;
+      return obj && typeof obj === "object" ? obj : null;
+    } catch {
+      return null;
+    }
+  }
+
   const state = {
     isVisible: false,
     plans: [],
@@ -302,6 +322,7 @@ export function createPlanStudio(container, ctx) {
     clearProjectLink();
     const res = await apiFetch(`/api/plans/load?name=${encodeURIComponent(name)}`);
     state.activeSource = { kind: "builtin", name: res.name, path: res.path };
+    saveStudioSelection({ kind: "builtin", name: res.name });
     state.plan = res.raw && Array.isArray(res.raw.units) ? res.raw : emptyPlan();
     state.breakpoints = new Set();
     state.selectedIdx = 0;
@@ -314,6 +335,7 @@ export function createPlanStudio(container, ctx) {
     clearProjectLink();
     const res = await apiFetch(`/api/plans/load?path=${encodeURIComponent(absPath)}`);
     state.activeSource = { kind: "path", name: res.name, path: res.path };
+    saveStudioSelection({ kind: "path", path: res.path });
     state.plan = res.raw && Array.isArray(res.raw.units) ? res.raw : emptyPlan();
     state.breakpoints = new Set();
     state.selectedIdx = 0;
@@ -334,6 +356,7 @@ export function createPlanStudio(container, ctx) {
       state.linkedPlansMdPath = proj.plans_md;
       state.linkedProjectName = proj.name;
       state.linkedConvId = proj.conversation_id;
+      saveStudioSelection({ kind: "project_md", plansMdPath: proj.plans_md });
       state.linkedPhase = null;
       state.linkedBaseSha256 = proj.status.sha256 || null;
       state.dirty = false;
@@ -361,6 +384,7 @@ export function createPlanStudio(container, ctx) {
       state.linkedPhase = res.phase;
       state.linkedProjectName = projName;
       state.linkedConvId = proj?.conversation_id || null;
+      saveStudioSelection({ kind: "project_md", plansMdPath: res.plans_md_path });
       state.linkedBaseSha256 = res.sha256 || proj?.status?.sha256 || null;
       state.activeSource = existingBuiltin
         ? { kind: "builtin", name: existingBuiltin.name, path: existingBuiltin.path }
@@ -1059,9 +1083,7 @@ export function createPlanStudio(container, ctx) {
         ? bpRaw.split(",").map((s) => Number(s.trim())).filter((n) => Number.isInteger(n))
         : [];
       const chosenHarness = harnessSel ? harnessSel.value : "agy";
-      const chosenEffort = effortSel && effortWrap && !effortWrap.classList.contains("hidden")
-        ? (effortSel.value || null)
-        : null;
+      const { model: chosenModel, effort: chosenEffort } = readModelEffortSelection(modelSel, effortSel, effortWrap);
       const payload = {
         ...(saved.source_kind === "builtin" ? { plan_name: saved.name } : { plan_path: saved.path }),
         project_root: projInp.value.trim(),
@@ -1072,7 +1094,7 @@ export function createPlanStudio(container, ctx) {
         effort: chosenEffort,
         overrides: {
           mode: document.getElementById("launch-mode").value || null,
-          model: modelSel.value || null,
+          model: chosenModel,
           dangerously_skip_permissions: document.getElementById("launch-skip-perms").checked,
         },
       };
@@ -1266,7 +1288,7 @@ export function createPlanStudio(container, ctx) {
           <button id="btn-md-write" class="btn btn-primary" type="button">回写 PLANS.md</button>
         </div>
         <div id="sync-md-status" class="muted" style="font-size:12px;"></div>
-        <pre id="sync-md-output" class="mono" style="max-height:280px; overflow:auto; padding:10px; border-radius:8px; background:rgba(0,0,0,0.25); white-space:pre-wrap; display:none;"></pre>
+        <pre id="sync-md-output" class="code-block" style="max-height:280px; overflow:auto; display:none;"></pre>
         <div id="sync-copy-row" class="row" style="justify-content:flex-end; display:none;">
           <button id="btn-copy-sync-prompt" class="btn btn-sm" type="button">复制重读同步提示词</button>
         </div>
@@ -1412,6 +1434,7 @@ export function createPlanStudio(container, ctx) {
       const btn = document.getElementById("btn-md-review");
       btn.disabled = true;
       statusEl.textContent = "正在发送只读评审请求给项目线程，请稍候...";
+      const { model: reviewModel, effort: reviewEffort } = readModelEffortSelection(syncModelSel, syncEffortSel, syncEffortWrap);
       try {
         const res = await apiFetch("/api/plans/review-md", {
           method: "POST",
@@ -1422,10 +1445,8 @@ export function createPlanStudio(container, ctx) {
             conversation_id: convId,
             project_root: projEl.value.trim() || null,
             harness: syncHarnessSel ? syncHarnessSel.value : null,
-            model: syncModelSel && syncModelSel.value ? syncModelSel.value : null,
-            effort: syncEffortSel && syncEffortWrap && !syncEffortWrap.classList.contains("hidden") && syncEffortSel.value
-              ? syncEffortSel.value
-              : null,
+            model: reviewModel,
+            effort: reviewEffort,
             send: true,
           },
         });
@@ -1904,8 +1925,25 @@ export function createPlanStudio(container, ctx) {
         loadActiveExecutionState(),
         loadTemplates(),
       ]);
-      await validateCurrent();
-      render();
+      const saved = readStudioSelection();
+      let restored = false;
+      if (saved) {
+        try {
+          if (saved.kind === "project_md" && saved.plansMdPath && state.projectPlans.some((p) => p.plans_md === saved.plansMdPath)) {
+            await openProjectPlan(saved.plansMdPath, { silent: true });
+            restored = true;
+          } else if (saved.kind === "builtin" && saved.name && state.plans.some((p) => p.name === saved.name)) {
+            await openBuiltin(saved.name);
+            restored = true;
+          }
+        } catch {
+          restored = false;
+        }
+      }
+      if (!restored) {
+        await validateCurrent();
+        render();
+      }
     },
     async refresh() {
       await Promise.all([

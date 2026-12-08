@@ -1,4 +1,4 @@
-import { apiFetch, connectRunStream, esc, harnessBadgeHtml, syncModelEffortSelects } from "./api.js";
+import { apiFetch, connectRunStream, esc, harnessBadgeHtml, readModelEffortSelection, syncModelEffortSelects } from "./api.js";
 
 function statusBadge(status, active) {
   const label = active && status !== "running" ? `${status} (active)` : status;
@@ -6,6 +6,34 @@ function statusBadge(status, active) {
 }
 
 export function createRunMonitor(container, ctx) {
+  const MONITOR_STATE_KEY = "ffa.monitor.selection_v1";
+
+  function readMonitorSavedState() {
+    try {
+      const raw = localStorage.getItem(MONITOR_STATE_KEY);
+      const obj = raw ? JSON.parse(raw) : null;
+      return obj && typeof obj === "object" ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveMonitorState() {
+    try {
+      localStorage.setItem(
+        MONITOR_STATE_KEY,
+        JSON.stringify({
+          runId: state.selectedRunId || null,
+          evidenceTab: state.evidenceTab || "stream",
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  const savedMonitor = readMonitorSavedState();
+
   const state = {
     runs: [],
     filterProject: "",
@@ -14,7 +42,7 @@ export function createRunMonitor(container, ctx) {
     detail: null,
     inspectData: null,
     turnsData: null,
-    evidenceTab: "stream", // "stream" | "inspect" | "turns"
+    evidenceTab: ["stream", "inspect", "turns"].includes(savedMonitor.evidenceTab) ? savedMonitor.evidenceTab : "stream",
     streamLines: [],
     closeStream: null,
     editingPlan: false,
@@ -91,14 +119,17 @@ export function createRunMonitor(container, ctx) {
     });
   }
 
-  async function loadRunsList() {
+  async function loadRunsList({ preferredRunId = null } = {}) {
     const qs = new URLSearchParams();
     if (state.filterProject.trim()) qs.set("project", state.filterProject.trim());
     if (state.filterStatus) qs.set("status", state.filterStatus);
     const data = await apiFetch(`/api/runs?${qs.toString()}`);
     state.runs = data.items || [];
     if (!state.selectedRunId && state.runs.length) {
-      await selectRun(state.runs[0].run_id);
+      const matched = preferredRunId
+        ? state.runs.find((r) => r.run_id === preferredRunId)
+        : null;
+      await selectRun((matched || state.runs[0]).run_id);
       return;
     }
     renderRunsSidebar();
@@ -120,6 +151,7 @@ export function createRunMonitor(container, ctx) {
 
   async function selectRun(runId) {
     state.selectedRunId = runId;
+    saveMonitorState();
     state.editingPlan = false;
     state.inspectData = null;
     state.turnsData = null;
@@ -439,7 +471,7 @@ export function createRunMonitor(container, ctx) {
             </div>
           </div>
           <div class="panel-body stack">
-            <div class="muted mono">项目：${esc(meta.project_root)} | 引擎：${esc(curHarness)} | 会话：${esc(meta.conversation_id)}</div>
+            <div class="muted mono row" style="gap:6px;">项目：${esc(meta.project_root)} | ${harnessBadgeHtml(curHarness)} | 会话：${esc(meta.conversation_id)}</div>
             <div class="muted mono">TUI 命令：<span id="run-tui-cmd-text">${esc(cachedTuiCmd)}</span></div>
 
             <div class="row">
@@ -454,7 +486,7 @@ export function createRunMonitor(container, ctx) {
             </div>
 
             ${stoppedEditable ? `
-              <div class="panel" style="background:#0d1117;">
+              <div class="panel run-resume-card">
                 <div class="panel-body stack">
                   ${st.needs_state_confirmation ? `
                     <div class="alert alert-err">
@@ -627,10 +659,7 @@ export function createRunMonitor(container, ctx) {
 
     const doResume = async (action, gotoId = null) => {
       const targetH = resumeHarnessSel ? resumeHarnessSel.value : curHarness;
-      const chosenModel = resumeModelSel && resumeModelSel.value ? resumeModelSel.value : null;
-      const chosenEffort = resumeEffortSel && resumeEffortWrap && !resumeEffortWrap.classList.contains("hidden") && resumeEffortSel.value
-        ? resumeEffortSel.value
-        : null;
+      const { model: chosenModel, effort: chosenEffort } = readModelEffortSelection(resumeModelSel, resumeEffortSel, resumeEffortWrap);
       try {
         await apiFetch(`/api/runs/${encodeURIComponent(d.run_id)}/resume`, {
           method: "POST",
@@ -664,6 +693,7 @@ export function createRunMonitor(container, ctx) {
     mainEl.querySelectorAll(".subtab[data-etab]").forEach((tab) => {
       tab.onclick = async () => {
         state.evidenceTab = tab.dataset.etab;
+        saveMonitorState();
         await refreshSelected(state.evidenceTab === "inspect");
       };
     });
@@ -710,7 +740,11 @@ export function createRunMonitor(container, ctx) {
   return {
     async init() {
       render();
-      await loadRunsList();
+      await loadRunsList({ preferredRunId: savedMonitor.runId || null });
+    },
+    onActivate() {
+      if (!container.querySelector("#runs-sidebar-list")) render();
+      loadRunsList().catch(() => {});
     },
     async openRun(runId) {
       if (!container.querySelector("#runs-sidebar-list")) render();

@@ -4,23 +4,43 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FlowForge-agy (FFa) 控制台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("ffa.theme");
+        document.documentElement.dataset.theme = t === "dark" ? "dark" : "light";
+      } catch (e) {
+        document.documentElement.dataset.theme = "light";
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/styles.css?v=19" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-badge">FFa</span>
-      <div>
-        <h1>FlowForge-agy 控制台</h1>
-        <p id="meta-summary" class="muted">加载环境信息...</p>
-      </div>
+      <span class="brand-badge" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l1.9 4.9L19 9.8l-4.5 2.7L15.6 18 12 14.9 8.4 18l1.1-5.5L5 9.8l5.1-1.9z"/>
+        </svg>
+      </span>
+      <h1>FlowForge-agy</h1>
+      <button id="meta-info-btn" class="meta-pill" type="button" title="查看环境路径与引擎信息">
+        <span class="meta-dot"></span>
+        <span id="meta-summary">加载中...</span>
+      </button>
     </div>
-    <nav class="nav-tabs" aria-label="主视图切换">
-      <button id="btn-ui-reload" class="btn btn-sm btn-primary hidden" type="button" style="margin-right:6px;">界面已更新 · 点击刷新</button>
-      <button id="tab-chat" class="nav-btn active" data-view="chat">对话工作台</button>
-      <button id="tab-studio" class="nav-btn" data-view="studio">计划编排</button>
-      <button id="tab-monitor" class="nav-btn" data-view="monitor">任务控制台</button>
+
+    <nav class="nav-tabs nav-segmented" aria-label="主视图切换">
+      <button id="tab-chat" class="nav-btn active" data-view="chat" type="button">对话工作台</button>
+      <button id="tab-studio" class="nav-btn" data-view="studio" type="button">计划编排</button>
+      <button id="tab-monitor" class="nav-btn" data-view="monitor" type="button">任务控制台</button>
     </nav>
+
+    <div class="topbar-actions">
+      <button id="btn-ui-reload" class="btn btn-sm btn-primary hidden" type="button">界面已更新 · 点击刷新</button>
+      <button id="btn-theme-toggle" class="icon-btn" type="button" title="切换深色/浅色主题" aria-label="切换深色/浅色主题"></button>
+    </div>
   </header>
 
   <main class="main-shell">
@@ -41,6 +61,6 @@
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=8"></script>
+  <script type="module" src="/static/app.js?v=19"></script>
 </body>
 </html>
