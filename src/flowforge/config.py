@@ -67,6 +67,8 @@ class FlowForgeConfig:
     runs_dir: Path = DEFAULT_RUNS_DIR
     plans_dir: Path = DEFAULT_PLANS_DIR
     threads_file: Path | None = None
+    ra_harness_config: Path | None = None
+    ra_thread_bin: Path | None = None
     web_host: str = DEFAULT_WEB_HOST
     web_port: int = DEFAULT_WEB_PORT
     timezone: ZoneInfo = LOG_TIMEZONE
@@ -135,7 +137,7 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     if raw is None:
         raw = {}
     root = _mapping(raw, "configuration")
-    _check_keys(root, {"agy", "paths", "web", "timezone"}, "top-level")
+    _check_keys(root, {"agy", "paths", "ra", "web", "timezone"}, "top-level")
 
     agy = _mapping(root.get("agy", {}), "agy")
     _check_keys(
@@ -179,6 +181,11 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     plans_dir = _path(paths.get("plans"), "paths.plans", DEFAULT_PLANS_DIR)
     threads_file = _optional_path(paths.get("threads_file"), "paths.threads_file")
 
+    ra_cfg = _mapping(root.get("ra", {}), "ra")
+    _check_keys(ra_cfg, {"harness_config", "thread_bin"}, "ra")
+    ra_harness_config = _optional_path(ra_cfg.get("harness_config"), "ra.harness_config")
+    ra_thread_bin = _optional_path(ra_cfg.get("thread_bin"), "ra.thread_bin")
+
     web_cfg = _mapping(root.get("web", {}), "web")
     _check_keys(web_cfg, {"host", "port"}, "web")
     web_host = web_cfg.get("host", DEFAULT_WEB_HOST)
@@ -208,6 +215,8 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
         runs_dir=runs_dir,
         plans_dir=plans_dir,
         threads_file=threads_file,
+        ra_harness_config=ra_harness_config,
+        ra_thread_bin=ra_thread_bin,
         web_host=web_host.strip(),
         web_port=web_port,
         timezone=timezone,

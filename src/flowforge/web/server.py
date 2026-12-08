@@ -35,6 +35,15 @@ from flowforge.executor.plan_sync import (
 from flowforge.executor.state import RunStore, list_runs
 from flowforge.interfaces.logs import InterfaceError
 from flowforge.interfaces.turns import load_conversation_turns
+from flowforge.ra_bridge import (
+    available_harnesses,
+    get_open_tui_command,
+    is_ra_enabled,
+    list_models_for_harness,
+    load_canonical_turns_as_ffa,
+    switch_thread as ra_switch_thread,
+    sync_thread as ra_sync_thread,
+)
 from flowforge.web.agy_info import list_conversations, list_models
 from flowforge.web.manager import RunManager
 from flowforge.web.plans import (
@@ -51,6 +60,7 @@ from flowforge.web.threads import (
     discover_slash_commands,
     load_threads_registry,
     resolve_thread_cwd,
+    resolve_thread_entry,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -219,6 +229,10 @@ def create_app(
                     "host": cfg.web_host,
                     "port": cfg.web_port,
                 },
+                "ra": {
+                    "enabled": is_ra_enabled(cfg),
+                    "harnesses": available_harnesses(cfg),
+                },
                 "runtime": {
                     "boot_id": boot_id,
                     "active_tasks": run_manager.active_task_count(),
@@ -235,6 +249,12 @@ def create_app(
     async def handle_agy_models(_request: web.Request) -> web.Response:
         loop = asyncio.get_running_loop()
         data = await loop.run_in_executor(None, list_models, cfg)
+        return web.json_response(data)
+
+    async def handle_harnesses_models(request: web.Request) -> web.Response:
+        harness = (request.query.get("harness") or "agy").strip()
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(None, list_models_for_harness, cfg, harness)
         return web.json_response(data)
 
     async def handle_templates(_request: web.Request) -> web.Response:
@@ -703,21 +723,97 @@ def create_app(
         enriched = []
         for item in reg["threads"]:
             cid = item["conversation_id"]
-            enriched.append({**item, "runtime": active_map.get(cid, {"active": False, "conversation_id": cid})})
+            rt = active_map.get(cid, {"active": False, "conversation_id": cid})
+            enriched.append({**item, "runtime": rt})
         return web.json_response(
             {
                 "path": reg["path"],
                 "exists": reg["exists"],
+                "schema_version": reg.get("schema_version", 1),
                 "updated_at": reg["updated_at"],
+                "ra_enabled": is_ra_enabled(cfg),
+                "available_harnesses": available_harnesses(cfg),
                 "threads": enriched,
                 "active_conversations": active_map,
                 "error": reg["error"],
             }
         )
 
+    async def handle_thread_switch(request: web.Request) -> web.Response:
+        thread_name = request.match_info["name"]
+        entry = resolve_thread_entry(cfg.threads_file, thread_name)
+        if entry is None:
+            return _json_error(404, f"未在 threads.json 中找到线程：{thread_name}")
+        if not is_ra_enabled(cfg):
+            raise ValueError("未启用 Ra 多 Harness 配置（缺少 harnesses.json / ra-thread）。")
+        if run_manager.is_thread_active(entry):
+            raise RunConflictError(f"线程 {entry['name']} 正在执行中，请等待完成或停止后再切换 Harness。")
+
+        body = await _read_json_body(request)
+        target = body.get("target")
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("target 不能为空。")
+        eager = bool(body.get("eager", False))
+
+        loop = asyncio.get_running_loop()
+        sw_res = await loop.run_in_executor(
+            None,
+            lambda: ra_switch_thread(cfg, entry["name"], target.strip(), eager=eager),
+        )
+        updated = resolve_thread_entry(cfg.threads_file, entry["name"]) or entry
+        cid = updated["conversation_id"]
+        return web.json_response(
+            {
+                "ok": True,
+                "thread": {**updated, "runtime": run_manager.get_conversation_status(cid)},
+                "switch": sw_res,
+            }
+        )
+
+    async def handle_thread_sync(request: web.Request) -> web.Response:
+        thread_name = request.match_info["name"]
+        entry = resolve_thread_entry(cfg.threads_file, thread_name)
+        if entry is None:
+            return _json_error(404, f"未在 threads.json 中找到线程：{thread_name}")
+        if not is_ra_enabled(cfg):
+            raise ValueError("未启用 Ra 多 Harness 配置。")
+        body = await _read_json_body(request) if request.can_read_body else {}
+        from_h = body.get("from") if isinstance(body, dict) and isinstance(body.get("from"), str) else None
+        loop = asyncio.get_running_loop()
+        sync_res = await loop.run_in_executor(
+            None,
+            lambda: ra_sync_thread(cfg, entry["name"], from_harness=from_h),
+        )
+        updated = resolve_thread_entry(cfg.threads_file, entry["name"]) or entry
+        return web.json_response({"ok": True, "thread": updated, "sync": sync_res})
+
     async def handle_conversation_turns(request: web.Request) -> web.Response:
         conv_id = validate_conversation_id(request.match_info["conv_id"])
         runtime = run_manager.get_conversation_status(conv_id)
+        entry = resolve_thread_entry(cfg.threads_file, conv_id)
+        if entry is not None:
+            ledger_raw = entry.get("ledger_file")
+            if is_ra_enabled(cfg):
+                loop = asyncio.get_running_loop()
+                try:
+                    await loop.run_in_executor(None, lambda: ra_sync_thread(cfg, entry["name"]))
+                    entry = resolve_thread_entry(cfg.threads_file, entry["name"]) or entry
+                    ledger_raw = entry.get("ledger_file")
+                except Exception:
+                    pass
+            if isinstance(ledger_raw, str) and ledger_raw and Path(ledger_raw).is_file():
+                items = load_canonical_turns_as_ffa(Path(ledger_raw), conv_id)
+                return web.json_response(
+                    {
+                        "conversation_id": conv_id,
+                        "thread_name": entry["name"],
+                        "active_harness": entry.get("active_harness", "agy"),
+                        "source": "canonical_ledger",
+                        "items": items,
+                        "runtime": runtime,
+                        "error": None,
+                    }
+                )
         try:
             turns = load_conversation_turns(
                 conv_id,
@@ -727,6 +823,9 @@ def create_app(
             return web.json_response(
                 {
                     "conversation_id": conv_id,
+                    "thread_name": entry["name"] if entry else None,
+                    "active_harness": entry.get("active_harness", "agy") if entry else "agy",
+                    "source": "transcript",
                     "items": [t.as_dict() for t in turns],
                     "runtime": runtime,
                     "error": None,
@@ -742,6 +841,17 @@ def create_app(
                     "error": None if "does not exist" in msg else msg,
                 }
             )
+
+    async def handle_conversation_tui_cmd(request: web.Request) -> web.Response:
+        conv_id = validate_conversation_id(request.match_info["conv_id"])
+        entry = resolve_thread_entry(cfg.threads_file, conv_id)
+        req_h = request.query.get("harness")
+        loop = asyncio.get_running_loop()
+        info = await loop.run_in_executor(
+            None,
+            lambda: get_open_tui_command(cfg, entry, conversation_id=conv_id, harness=req_h),
+        )
+        return web.json_response({"conversation_id": conv_id, **info})
 
     async def handle_conversation_slash_commands(request: web.Request) -> web.Response:
         conv_id = validate_conversation_id(request.match_info["conv_id"])
@@ -813,11 +923,12 @@ def create_app(
         prompt = body.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt 不能为空。")
+        entry = resolve_thread_entry(cfg.threads_file, conv_id)
         raw_cwd = body.get("cwd")
         if isinstance(raw_cwd, str) and raw_cwd.strip():
             cwd_path = Path(raw_cwd.strip())
         elif raw_cwd is None:
-            resolved = resolve_thread_cwd(cfg.threads_file, conv_id)
+            resolved = Path(entry["cwd"]).expanduser() if entry else resolve_thread_cwd(cfg.threads_file, conv_id)
             if resolved is None:
                 raise ValueError("未在 threads.json 中找到该会话，请显式传入 cwd。")
             cwd_path = resolved
@@ -827,16 +938,31 @@ def create_app(
         if overrides is not None and not isinstance(overrides, dict):
             raise ValueError("overrides 必须是对象。")
 
+        harness = body.get("harness")
+        if not isinstance(harness, str) or not harness.strip():
+            harness = entry.get("active_harness", "agy") if entry else "agy"
+        effort = body.get("effort") if isinstance(body.get("effort"), str) else None
+        raw_images = body.get("images")
+        images: list[str] = [str(p) for p in raw_images if isinstance(p, str)] if isinstance(raw_images, list) else []
+        if not images and "[用户附图" in prompt:
+            for m in re.finditer(r"^\s*-\s+(/\S+)\s*$", prompt, re.MULTILINE):
+                images.append(m.group(1))
+
         turn_id = run_manager.send_chat_async(
             conversation_id=conv_id,
             cwd=cwd_path,
             prompt=prompt,
             overrides=overrides,
+            harness=harness.strip(),
+            effort=effort.strip() if effort else None,
+            images=images,
+            thread_entry=entry,
         )
         return web.json_response(
             {
                 "turn_id": turn_id,
                 "conversation_id": conv_id,
+                "harness": harness.strip(),
                 "runtime": run_manager.get_conversation_status(conv_id),
             }
         )
@@ -848,6 +974,9 @@ def create_app(
 
     async def handle_conversation_compact(request: web.Request) -> web.Response:
         conv_id = validate_conversation_id(request.match_info["conv_id"])
+        entry = resolve_thread_entry(cfg.threads_file, conv_id)
+        if entry is not None and str(entry.get("active_harness") or "agy") != "agy":
+            raise ValueError(f"当前引擎为 {entry.get('active_harness')}，仅 agy 支持原生 /compact 压缩。")
         if run_manager.is_conversation_active(conv_id):
             raise RunConflictError(f"会话 {conv_id} 正在执行中，请等待完成或停止后再压缩。")
         loop = asyncio.get_running_loop()
@@ -926,6 +1055,7 @@ def create_app(
     app.router.add_get("/api/meta", handle_meta)
     app.router.add_get("/api/agy/conversations", handle_agy_conversations)
     app.router.add_get("/api/agy/models", handle_agy_models)
+    app.router.add_get("/api/harnesses/models", handle_harnesses_models)
     app.router.add_get("/api/templates", handle_templates)
     app.router.add_get("/api/templates/{name}/render", handle_template_render)
 
@@ -940,8 +1070,11 @@ def create_app(
     app.router.add_delete("/api/plans/{name}", handle_plans_delete)
 
     app.router.add_get("/api/threads", handle_threads_list)
+    app.router.add_post("/api/threads/{name}/switch", handle_thread_switch)
+    app.router.add_post("/api/threads/{name}/sync", handle_thread_sync)
     app.router.add_get("/api/media", handle_media_get)
     app.router.add_get("/api/conversations/{conv_id}/turns", handle_conversation_turns)
+    app.router.add_get("/api/conversations/{conv_id}/tui-cmd", handle_conversation_tui_cmd)
     app.router.add_get("/api/conversations/{conv_id}/slash-commands", handle_conversation_slash_commands)
     app.router.add_get("/api/conversations/{conv_id}/stream", handle_conversation_stream)
     app.router.add_post("/api/conversations/{conv_id}/uploads", handle_conversation_upload)

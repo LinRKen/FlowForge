@@ -61,6 +61,14 @@ WORKBENCH_COMMANDS: tuple[dict[str, Any], ...] = (
         "source_path": None,
     },
     {
+        "command": "/harness",
+        "name": "harness",
+        "category": "workbench",
+        "description": "热切换当前线程的底层 Harness 引擎（同步历史不断流）",
+        "usage": "/harness <agy|codex|claude|kimi|deepseek>",
+        "source_path": None,
+    },
+    {
         "command": "/plan-import",
         "name": "plan-import",
         "category": "workbench",
@@ -72,7 +80,7 @@ WORKBENCH_COMMANDS: tuple[dict[str, Any], ...] = (
         "command": "/tui",
         "name": "tui",
         "category": "workbench",
-        "description": "复制当前线程对应的原生 agy TUI 续聊命令（agy -r）到剪贴板",
+        "description": "复制当前线程对应活跃 Harness 的原生 TUI 续聊命令到剪贴板",
         "usage": "/tui",
         "source_path": None,
     },
@@ -268,6 +276,7 @@ def load_threads_registry(threads_file: Path | None) -> dict[str, Any]:
         if not isinstance(raw_threads, list):
             raise ValueError("threads.json 的 threads 字段必须是数组。")
 
+        schema_version = raw.get("schema_version", 1)
         normalized: list[dict[str, Any]] = []
         for idx, item in enumerate(raw_threads):
             if not isinstance(item, dict):
@@ -277,26 +286,48 @@ def load_threads_registry(threads_file: Path | None) -> dict[str, Any]:
             cwd = item.get("cwd")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError(f"threads[{idx}].name 不能为空。")
-            if not isinstance(conv_id, str) or not conv_id.strip():
-                raise ValueError(f"threads[{idx}].conversation_id 不能为空。")
             if not isinstance(cwd, str) or not cwd.strip():
                 raise ValueError(f"threads[{idx}].cwd 不能为空。")
+
+            active_harness = str(item.get("active_harness") or "agy").strip() or "agy"
+            raw_bindings = item.get("bindings")
+            bindings: dict[str, Any] = {}
+            if isinstance(raw_bindings, dict):
+                for hk, hv in raw_bindings.items():
+                    bindings[str(hk)] = dict(hv) if isinstance(hv, dict) else None
+            if (not isinstance(conv_id, str) or not conv_id.strip()) and isinstance(bindings.get(active_harness), dict):
+                conv_id = bindings[active_harness].get("session_id")
+            if not isinstance(conv_id, str) or not conv_id.strip():
+                raise ValueError(f"threads[{idx}].conversation_id 不能为空。")
+
+            norm_conv = validate_conversation_id(conv_id.strip())
+            if not bindings:
+                bindings = {active_harness: {"session_id": norm_conv, "synced_up_to_seq": 0, "native_cursor": {}, "injected_keys": [], "pending_delta_from_seq": None}}
+            active_b = bindings.get(active_harness) if isinstance(bindings.get(active_harness), dict) else {}
+            pending_seq = active_b.get("pending_delta_from_seq") if isinstance(active_b, dict) else None
+
             normalized.append(
                 {
                     "name": name.strip(),
                     "thread_type": item.get("thread_type"),
                     "group": item.get("group"),
-                    "conversation_id": validate_conversation_id(conv_id.strip()),
+                    "conversation_id": norm_conv,
                     "cwd": cwd.strip(),
                     "plans_md": item.get("plans_md"),
                     "plans_js": item.get("plans_js"),
                     "created_at": item.get("created_at"),
+                    "active_harness": active_harness,
+                    "ledger_file": item.get("ledger_file"),
+                    "bindings": bindings,
+                    "pending_delta_from_seq": pending_seq,
+                    "registered": True,
                 }
             )
 
         return {
             "path": str(resolved),
             "exists": True,
+            "schema_version": schema_version,
             "updated_at": raw.get("updated_at"),
             "threads": normalized,
             "error": None,
@@ -311,12 +342,27 @@ def load_threads_registry(threads_file: Path | None) -> dict[str, Any]:
         }
 
 
-def resolve_thread_cwd(threads_file: Path | None, conversation_id: str) -> Path | None:
-    """Look up a conversation's registered cwd in threads.json when omitted."""
+def resolve_thread_entry(threads_file: Path | None, identifier: str) -> dict[str, Any] | None:
+    """Resolve a thread entry by thread name, active conversation_id, or any bound session_id."""
+    if not identifier:
+        return None
     reg = load_threads_registry(threads_file)
     for item in reg["threads"]:
-        if item["conversation_id"] == conversation_id:
-            return Path(item["cwd"]).expanduser()
+        if item["name"] == identifier or item["conversation_id"] == identifier:
+            return item
+        bindings = item.get("bindings") or {}
+        if isinstance(bindings, dict):
+            for b in bindings.values():
+                if isinstance(b, dict) and b.get("session_id") == identifier:
+                    return item
+    return None
+
+
+def resolve_thread_cwd(threads_file: Path | None, conversation_id: str) -> Path | None:
+    """Look up a conversation's registered cwd in threads.json when omitted."""
+    entry = resolve_thread_entry(threads_file, conversation_id)
+    if entry is not None:
+        return Path(entry["cwd"]).expanduser()
     return None
 
 

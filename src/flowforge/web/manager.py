@@ -15,8 +15,9 @@ from typing import Any
 from uuid import uuid4
 
 from flowforge.agy.ids import validate_conversation_id
-from flowforge.agy.runner import run_prompt
 from flowforge.config import ALLOWED_AGY_MODES, FlowForgeConfig
+from flowforge.ra_bridge import is_ra_enabled, sync_thread as ra_sync_thread
+from flowforge.runners import run_harness_turn
 from flowforge.executor.engine import (
     ExecutorError,
     RunConflictError,
@@ -61,6 +62,26 @@ class RunManager:
             if th is not None and th.is_alive():
                 return True
             return conv_id in self._conv_active
+
+    def is_thread_active(self, thread_entry: dict[str, Any] | None) -> bool:
+        """Check whether a logical thread or any of its bound sessions is currently active."""
+        if not thread_entry:
+            return False
+        sids: set[str] = set()
+        if isinstance(thread_entry.get("conversation_id"), str) and thread_entry["conversation_id"]:
+            sids.add(thread_entry["conversation_id"])
+        bindings = thread_entry.get("bindings") or {}
+        if isinstance(bindings, dict):
+            for b in bindings.values():
+                if isinstance(b, dict) and isinstance(b.get("session_id"), str) and b["session_id"]:
+                    sids.add(b["session_id"])
+        for sid in sids:
+            try:
+                if self.is_conversation_active(sid):
+                    return True
+            except ValueError:
+                continue
+        return False
 
     def get_conversation_status(self, conversation_id: str) -> dict[str, Any]:
         conv_id = validate_conversation_id(conversation_id)
@@ -441,6 +462,10 @@ class RunManager:
         cwd: Path,
         prompt: str,
         overrides: dict[str, Any] | None = None,
+        harness: str | None = None,
+        effort: str | None = None,
+        images: list[str] | None = None,
+        thread_entry: dict[str, Any] | None = None,
     ) -> str:
         """Execute a single interactive workbench prompt on conversation_id and broadcast SSE events."""
         eff_cfg = self._effective_config(overrides)
@@ -450,6 +475,13 @@ class RunManager:
         resolved_cwd = Path(cwd).expanduser().resolve()
         if not resolved_cwd.is_dir():
             raise ExecutorError(f"目标工作目录不存在：{resolved_cwd}")
+
+        eff_harness = str(
+            harness
+            or (thread_entry.get("active_harness") if isinstance(thread_entry, dict) else None)
+            or "agy"
+        ).strip()
+        thread_name = str(thread_entry.get("name") or "") if isinstance(thread_entry, dict) else ""
 
         stamp = datetime.now(eff_cfg.timezone).strftime("%Y%m%d-%H%M%S")
         turn_id = f"chat-{stamp}-{uuid4().hex[:6]}"
@@ -463,6 +495,7 @@ class RunManager:
                     "type": "stream_event",
                     "turn_id": turn_id,
                     "source": "workbench",
+                    "harness": eff_harness,
                     "payload": ev,
                 },
             )
@@ -474,33 +507,45 @@ class RunManager:
                     "type": "chat_start",
                     "turn_id": turn_id,
                     "source": "workbench",
+                    "harness": eff_harness,
+                    "thread_name": thread_name or None,
                     "prompt": prompt,
                     "cwd": str(resolved_cwd),
                 },
             )
             ready.set()
             try:
-                res = run_prompt(
+                res = run_harness_turn(
+                    eff_harness,
                     prompt,
                     conversation_id=conv_id,
                     cwd=resolved_cwd,
-                    agy_executable=eff_cfg.agy_executable,
-                    log_dir=eff_cfg.protocol_log_dir,
-                    timezone=eff_cfg.timezone,
+                    config=eff_cfg,
+                    thread_entry=thread_entry,
                     mode=eff_cfg.agy_mode,
                     model=eff_cfg.agy_model,
+                    effort=effort,
+                    images=images,
                     dangerously_skip_permissions=eff_cfg.dangerously_skip_permissions,
                     print_timeout=eff_cfg.print_timeout,
                     warn_after=eff_cfg.agy_warn_after,
                     on_event=_on_event,
                     on_process=lambda proc: self._set_conv_process(conv_id, proc),
                 )
+                sync_info: dict[str, Any] | None = None
+                if thread_name and is_ra_enabled(eff_cfg) and res.outcome == "completed":
+                    try:
+                        sync_info = ra_sync_thread(eff_cfg, thread_name, from_harness=eff_harness)
+                    except Exception:
+                        sync_info = None
                 self._publish_conv(
                     conv_id,
                     {
                         "type": "chat_end",
                         "turn_id": turn_id,
                         "source": "workbench",
+                        "harness": eff_harness,
+                        "thread_name": thread_name or None,
                         "outcome": res.outcome,
                         "returncode": res.returncode,
                         "response_text": res.response_text,
@@ -509,6 +554,7 @@ class RunManager:
                         "usage": res.usage,
                         "permission_denied_detected": res.permission_denied_detected,
                         "tool_errors": list(res.tool_errors),
+                        "sync": sync_info,
                     },
                 )
             except BaseException as exc:
@@ -519,6 +565,7 @@ class RunManager:
                         "type": "chat_end",
                         "turn_id": turn_id,
                         "source": "workbench",
+                        "harness": eff_harness,
                         "outcome": "failed",
                         "error": str(exc),
                     },
@@ -535,11 +582,12 @@ class RunManager:
                         "type": "worker_done",
                         "turn_id": turn_id,
                         "source": "workbench",
+                        "harness": eff_harness,
                     },
                 )
 
         with self._lock:
-            if self.is_conversation_active(conv_id):
+            if self.is_conversation_active(conv_id) or (thread_entry and self.is_thread_active(thread_entry)):
                 raise RunConflictError(f"会话 {conv_id} 正在执行中，请等待完成或先停止后再发送。")
             thread = threading.Thread(target=_worker, name=f"ffa-chat-{turn_id}", daemon=True)
             self._conv_threads[conv_id] = thread
@@ -547,6 +595,8 @@ class RunManager:
                 "kind": "chat_turn",
                 "id": turn_id,
                 "conversation_id": conv_id,
+                "thread_name": thread_name or None,
+                "harness": eff_harness,
                 "cwd": str(resolved_cwd),
                 "started_at": datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
                 "pid": None,

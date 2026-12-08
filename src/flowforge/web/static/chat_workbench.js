@@ -241,10 +241,19 @@ function formatTime(isoStr) {
   return m ? m[1] : String(isoStr);
 }
 
+function harnessBadgeHtml(harness) {
+  const h = String(harness || "agy").toLowerCase();
+  const safeCls = h.replace(/[^a-z0-9_-]/g, "");
+  return `<span class="badge badge-harness badge-harness-${safeCls}">${esc(h)}</span>`;
+}
+
 function sourceBadgeHtml(source) {
   if (source === "tui") return '<span class="badge badge-tui">原生 TUI</span>';
   if (source === "flowforge") return '<span class="badge badge-flowforge">FFa</span>';
   if (source === "workbench") return '<span class="badge badge-flowforge">工作台</span>';
+  if (["agy", "codex", "claude", "claude_code", "kimi", "deepseek", "deepseek-cc", "deepseek-codex"].includes(String(source || "").toLowerCase())) {
+    return harnessBadgeHtml(source);
+  }
   return `<span class="badge badge-unknown">${esc(source || "未知")}</span>`;
 }
 
@@ -259,17 +268,43 @@ function noArgWorkbenchCmd(cmd) {
 }
 
 export function createChatWorkbench(container, ctx) {
+  const MODEL_PREF_KEY = "ffa_model_by_harness_v1";
+  const EFFORT_PREF_KEY = "ffa_effort_by_harness_v1";
+
+  function readPrefMap(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      const obj = raw ? JSON.parse(raw) : {};
+      return obj && typeof obj === "object" ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writePref(key, harness, value) {
+    try {
+      const m = readPrefMap(key);
+      m[harness] = value;
+      localStorage.setItem(key, JSON.stringify(m));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   const state = {
     isVisible: true,
-    registry: { path: null, exists: false, updated_at: null, threads: [], error: null },
+    registry: { path: null, exists: false, updated_at: null, threads: [], available_harnesses: ["agy"], ra_enabled: false, error: null },
     adhocThreads: [],
     filterText: "",
+    selectedThreadName: null,
     selectedConvId: null,
     turns: [],
     localNotices: [],
     projectPlanSnapshots: new Map(),
     slashCommands: [],
     models: [],
+    modelsByHarness: {},
+    supportedEfforts: [],
     runtime: { active: false },
     liveTurn: null, // { id, kind, source, prompt, text, tools: [], statusText }
     streamClose: null,
@@ -278,7 +313,9 @@ export function createChatWorkbench(container, ctx) {
     pollTimer: null,
     mode: ctx.meta?.agy?.mode || "",
     model: ctx.meta?.agy?.model || "",
+    effort: "",
     dangerouslySkipPermissions: Boolean(ctx.meta?.agy?.dangerously_skip_permissions),
+    switching: false,
     draft: "",
     pendingAttachments: [],
     uploadingImages: false,
@@ -301,8 +338,22 @@ export function createChatWorkbench(container, ctx) {
   }
 
   function currentThread() {
+    const list = allThreads();
+    if (state.selectedThreadName) {
+      const byName = list.find((t) => t.name === state.selectedThreadName);
+      if (byName) return byName;
+    }
     if (!state.selectedConvId) return null;
-    return allThreads().find((t) => t.conversation_id === state.selectedConvId) || null;
+    return list.find((t) => t.conversation_id === state.selectedConvId) || null;
+  }
+
+  function activeHarness() {
+    return currentThread()?.active_harness || "agy";
+  }
+
+  function availableHarnesses() {
+    const list = state.registry.available_harnesses || ctx.meta?.ra?.harnesses || ["agy"];
+    return Array.isArray(list) && list.length > 0 ? list : ["agy"];
   }
 
   function effectiveRuntime() {
@@ -333,10 +384,28 @@ export function createChatWorkbench(container, ctx) {
     }
   }
 
-  async function loadModels() {
-    const res = await apiFetch("/api/agy/models").catch(() => ({ items: [] }));
-    state.models = res.items || [];
-    renderComposerControls();
+  async function loadModels(harnessOverride = null) {
+    const h = harnessOverride || activeHarness();
+    const res = await apiFetch(`/api/harnesses/models?harness=${encodeURIComponent(h)}`).catch(async () => {
+      if (h === "agy") {
+        return apiFetch("/api/agy/models").catch(() => ({ items: [] }));
+      }
+      return { items: [], supported_efforts: [] };
+    });
+    state.modelsByHarness[h] = res;
+    if (h === activeHarness() || !currentThread()) {
+      state.models = res.items || [];
+      state.supportedEfforts = Array.isArray(res.supported_efforts) ? res.supported_efforts : [];
+      const savedModelMap = readPrefMap(MODEL_PREF_KEY);
+      if (Object.prototype.hasOwnProperty.call(savedModelMap, h)) {
+        state.model = savedModelMap[h] || "";
+      } else {
+        state.model = res.default_model || (h === "agy" ? (ctx.meta?.agy?.model || "") : "");
+      }
+      const savedEffMap = readPrefMap(EFFORT_PREF_KEY);
+      state.effort = Object.prototype.hasOwnProperty.call(savedEffMap, h) ? (savedEffMap[h] || "") : "";
+      renderComposerControls();
+    }
   }
 
   async function loadThreads({ autoSelect = false } = {}) {
@@ -351,15 +420,71 @@ export function createChatWorkbench(container, ctx) {
       await selectConversation(list[0].conversation_id);
       return;
     }
-    if (state.selectedConvId) {
-      const cur = list.find((x) => x.conversation_id === state.selectedConvId);
-      if (cur && cur.runtime) {
+    const cur = currentThread();
+    if (cur) {
+      if (cur.conversation_id && cur.conversation_id !== state.selectedConvId) {
+        // Thread switched externally (e.g. via CLI ra-thread switch); follow seamlessly
+        state.selectedConvId = cur.conversation_id;
+        loadModels(cur.active_harness || "agy").catch(() => {});
+        loadTurnsAndSlash(cur.conversation_id).catch(() => {});
+        bindStream(cur.conversation_id);
+      }
+      if (cur.runtime) {
         state.runtime = cur.runtime;
       }
     }
     renderSidebar();
     renderHeader();
     renderComposerControls();
+  }
+
+  async function switchThreadHarness(targetHarness, { eager = false } = {}) {
+    const t = currentThread();
+    if (!t || !t.registered) {
+      ctx.toast("仅已登记的项目或 admin 线程支持切换 Harness。", "err");
+      return;
+    }
+    if (effectiveRuntime().active) {
+      ctx.toast("当前线程正在执行中，请等待完成或先停止后再切换。", "err");
+      return;
+    }
+    if (targetHarness === (t.active_harness || "agy")) return;
+
+    state.switching = true;
+    renderHeader();
+    renderComposerControls();
+    try {
+      const res = await apiFetch(`/api/threads/${encodeURIComponent(t.name)}/switch`, {
+        method: "POST",
+        body: { target: targetHarness, eager },
+      });
+      const updated = res.thread;
+      state.selectedThreadName = updated.name;
+      state.selectedConvId = updated.conversation_id;
+      const threads = state.registry.threads || [];
+      const idx = threads.findIndex((x) => x.name === updated.name);
+      if (idx >= 0) {
+        threads[idx] = updated;
+      }
+      await loadModels(updated.active_harness || targetHarness);
+      await loadTurnsAndSlash(updated.conversation_id);
+      bindStream(updated.conversation_id);
+      renderSidebar();
+      renderHeader();
+      renderComposerControls();
+      if ((updated.active_harness || targetHarness) === "agy" && updated.pending_delta_from_seq != null) {
+        addNotice(
+          "已切回 agy（默认惰性同步）",
+          "下一条消息发送时将自动前置带入跨平台增量历史，无需额外同步开销。",
+          "info"
+        );
+      }
+      ctx.toast(`${updated.name} 已热切换至 ${updated.active_harness}`, "ok");
+    } finally {
+      state.switching = false;
+      renderHeader();
+      renderComposerControls();
+    }
   }
 
   async function checkCurrentThreadPlansMd({ notifyOnChange = false } = {}) {
@@ -626,25 +751,30 @@ export function createChatWorkbench(container, ctx) {
 
   async function selectConversation(convId) {
     if (!convId) return;
-    if (!allThreads().some((t) => t.conversation_id === convId)) {
-      state.adhocThreads.push({
+    let matched = allThreads().find((t) => t.conversation_id === convId);
+    if (!matched) {
+      matched = {
         name: `会话 ${convId.slice(0, 8)}`,
         thread_type: "adhoc",
         group: "临时会话",
         conversation_id: convId,
+        active_harness: "agy",
         cwd: "",
         plans_md: null,
         plans_js: null,
+        registered: false,
         runtime: { active: false, conversation_id: convId },
-      });
+      };
+      state.adhocThreads.push(matched);
     }
+    state.selectedThreadName = matched.registered ? matched.name : null;
     state.selectedConvId = convId;
     state.liveTurn = null;
     state.localNotices = [];
     state.pendingAttachments = [];
     renderAttachmentsBar();
     renderSidebar();
-    await loadTurnsAndSlash(convId);
+    await Promise.all([loadModels(matched.active_harness || "agy"), loadTurnsAndSlash(convId)]);
     checkCurrentThreadPlansMd({ notifyOnChange: false }).catch(() => {});
     bindStream(convId);
   }
@@ -658,9 +788,13 @@ export function createChatWorkbench(container, ctx) {
   async function copyTuiCommand() {
     const t = currentThread();
     if (!t) return;
-    const cmd = t.cwd
-      ? `cd ${t.cwd} && agy -r ${t.conversation_id}`
-      : `agy -r ${t.conversation_id}`;
+    let cmd = t.cwd ? `cd ${t.cwd} && agy -r ${t.conversation_id}` : `agy -r ${t.conversation_id}`;
+    try {
+      const res = await apiFetch(`/api/conversations/${encodeURIComponent(t.conversation_id)}/tui-cmd`);
+      if (res && res.command) cmd = res.command;
+    } catch {
+      // fallback to local string
+    }
     try {
       await navigator.clipboard.writeText(cmd);
       ctx.toast(`已复制：${cmd}`, "ok");
@@ -741,6 +875,10 @@ export function createChatWorkbench(container, ctx) {
 
     if (cmd === "/compact") {
       if (!convId) return true;
+      if (activeHarness() !== "agy") {
+        ctx.toast(`当前引擎为 ${activeHarness()}，仅 agy 支持原生 /compact 压缩。`, "err");
+        return true;
+      }
       ctx.toast("正在压缩会话体积...", "ok");
       const res = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/compact`, {
         method: "POST",
@@ -752,6 +890,16 @@ export function createChatWorkbench(container, ctx) {
         `<pre class="code-block">${esc(detail)}</pre>`,
         res.ok ? "ok" : "err"
       );
+      return true;
+    }
+
+    if (cmd === "/harness") {
+      const target = arg.trim();
+      if (!target) {
+        ctx.toast(`当前引擎：${activeHarness()}（用法：/harness ${availableHarnesses().join(" | ")}）`, "ok");
+        return true;
+      }
+      await switchThreadHarness(target);
       return true;
     }
 
@@ -877,7 +1025,7 @@ export function createChatWorkbench(container, ctx) {
 
     if (raw.trim().startsWith("/") && !hasImages) {
       const firstTok = raw.trim().split(/\s+/)[0];
-      const wbSet = new Set(["/help", "/reload", "/mode", "/model", "/compact", "/switch", "/plan-import", "/tui"]);
+      const wbSet = new Set(["/help", "/reload", "/mode", "/model", "/compact", "/switch", "/harness", "/plan-import", "/tui"]);
       if (wbSet.has(firstTok)) {
         try {
           await handleWorkbenchCommand(raw);
@@ -911,7 +1059,13 @@ export function createChatWorkbench(container, ctx) {
       dangerously_skip_permissions: state.dangerouslySkipPermissions,
     };
 
-    const body = { prompt: finalPrompt, overrides };
+    const body = {
+      prompt: finalPrompt,
+      overrides,
+      harness: activeHarness(),
+      effort: state.effort || null,
+      images: hasImages ? state.pendingAttachments.map((att) => att.path) : [],
+    };
     if (t && t.cwd) body.cwd = t.cwd;
 
     try {
@@ -1180,17 +1334,19 @@ export function createChatWorkbench(container, ctx) {
     for (const [gName, items] of groups.entries()) {
       html += `<div class="thread-group-label">${esc(gName)} (${items.length})</div>`;
       for (const item of items) {
-        const active = item.conversation_id === state.selectedConvId;
+        const active = state.selectedThreadName ? item.name === state.selectedThreadName : item.conversation_id === state.selectedConvId;
         const rt = (item.conversation_id === state.selectedConvId ? effectiveRuntime() : item.runtime) || {};
         const isBusy = Boolean(rt.active);
         const dotCls = isBusy ? "status-dot busy" : "status-dot idle";
         const statusText = isBusy ? (rt.kind === "plan_run" ? "FFa执行中" : "对话中") : "空闲";
+        const hBadge = item.registered ? harnessBadgeHtml(item.active_harness || "agy") : "";
         html += `
           <div class="list-item ${active ? "active" : ""}" data-conv="${esc(item.conversation_id)}">
             <div style="min-width:0; flex:1;">
               <div class="row" style="gap:6px;">
                 <span class="${dotCls}"></span>
                 <strong style="word-break:break-word;">${esc(item.name)}</strong>
+                ${hBadge}
               </div>
               <div class="muted mono" style="font-size:11px; margin-top:2px;">${esc(item.conversation_id.slice(0, 8))}…</div>
             </div>
@@ -1228,18 +1384,32 @@ export function createChatWorkbench(container, ctx) {
       ? `打开 PLANS.md (${snap.unit_count} 单元)`
       : "打开 PLANS.md";
 
+    const isBusy = Boolean(rt.active);
+    const curH = t.active_harness || "agy";
+    const raReady = Boolean(state.registry.ra_enabled && t.registered);
+    const hList = availableHarnesses();
+    const harnessOpts = hList.map(
+      (h) => `<option value="${esc(h)}" ${h === curH ? "selected" : ""}>${esc(h)}</option>`
+    );
+    const lazyNote = curH === "agy" && t.pending_delta_from_seq != null
+      ? `<span class="badge badge-pending" title="切回 AGY 后的跨平台历史将在下轮发送时自动带入">待惰性同步</span>`
+      : "";
+
     hdr.innerHTML = `
       <div style="min-width:0;">
-        <div class="row" style="gap:8px;">
+        <div class="row" style="gap:8px; flex-wrap:wrap;">
           <h2>${esc(t.name)}</h2>
           ${t.group ? `<span class="badge badge-unknown">${esc(t.group)}</span>` : ""}
+          ${harnessBadgeHtml(curH)}
+          ${lazyNote}
           ${rtPill}
         </div>
         <div class="muted mono" style="margin-top:3px; word-break:break-all;">
           ${esc(t.conversation_id)}${t.cwd ? ` · ${esc(t.cwd)}` : ""}
         </div>
       </div>
-      <div class="row">
+      <div class="row" style="flex-wrap:wrap;">
+        ${t.registered ? `<select id="wb-harness-select" class="select" style="width:auto;" ${isBusy || state.switching || !raReady ? "disabled" : ""} title="${raReady ? "热切换当前线程底层 CLI 引擎" : "未启用 Ra 多 Harness 配置"}">${harnessOpts.join("")}</select>` : ""}
         ${rt.active && rt.kind === "plan_run" && rt.id ? `<button id="wb-jump-run" class="btn btn-sm btn-primary" type="button">查看任务控制台</button>` : ""}
         ${t.plans_md ? `<button id="wb-import-plans" class="btn btn-sm" type="button">${esc(planBtnLabel)}</button>` : ""}
         <button id="wb-copy-tui" class="btn btn-sm" type="button">复制 TUI 命令</button>
@@ -1247,6 +1417,15 @@ export function createChatWorkbench(container, ctx) {
       </div>
     `;
 
+    const hSel = hdr.querySelector("#wb-harness-select");
+    if (hSel) {
+      hSel.onchange = (e) => {
+        switchThreadHarness(e.target.value).catch((err) => {
+          ctx.toast(err.message, "err");
+          renderHeader();
+        });
+      };
+    }
     const jumpBtn = hdr.querySelector("#wb-jump-run");
     if (jumpBtn) jumpBtn.onclick = () => ctx.openRunInMonitor(rt.id);
     const impBtn = hdr.querySelector("#wb-import-plans");
@@ -1456,6 +1635,14 @@ export function createChatWorkbench(container, ctx) {
       modelOpts.push(`<option value="${esc(state.model)}" selected>${esc(state.model)}</option>`);
     }
 
+    const curH = activeHarness();
+    const effOpts = state.supportedEfforts.length > 0
+      ? [
+          `<option value="" ${state.effort === "" ? "selected" : ""}>推理：默认</option>`,
+          ...state.supportedEfforts.map((lv) => `<option value="${esc(lv)}" ${state.effort === lv ? "selected" : ""}>effort: ${esc(lv)}</option>`),
+        ]
+      : [];
+
     bar.innerHTML = `
       <select id="wb-mode-select" class="select" style="width:auto;">
         <option value="" ${state.mode === "" ? "selected" : ""}>模式：默认</option>
@@ -1466,6 +1653,7 @@ export function createChatWorkbench(container, ctx) {
       <select id="wb-model-select" class="select" style="width:auto; max-width:240px;">
         ${modelOpts.join("")}
       </select>
+      ${effOpts.length > 0 ? `<select id="wb-effort-select" class="select" style="width:auto;">${effOpts.join("")}</select>` : ""}
       <label class="row muted" style="gap:5px; cursor:pointer;" title="headless 模式无交互弹窗；plan 只读模式一般无需勾选，授权执行读写或 SSH 任务时按需勾选">
         <input id="wb-skip-perms" type="checkbox" ${state.dangerouslySkipPermissions ? "checked" : ""} />
         跳过权限确认
@@ -1474,7 +1662,7 @@ export function createChatWorkbench(container, ctx) {
       <button id="wb-attach-img-btn" class="btn btn-sm" type="button" ${!state.selectedConvId || state.uploadingImages ? "disabled" : ""}>📎 图片</button>
       <button id="wb-help-btn" class="btn btn-sm btn-ghost" type="button">/help</button>
       ${isBusy ? `<button id="wb-stop-btn" class="btn btn-danger" type="button">停止 (SIGINT)</button>` : ""}
-      <button id="wb-send-btn" class="btn btn-primary" type="button" ${!state.selectedConvId || isBusy || state.uploadingImages ? "disabled" : ""}>发送</button>
+      <button id="wb-send-btn" class="btn btn-primary" type="button" ${!state.selectedConvId || isBusy || state.uploadingImages || state.switching ? "disabled" : ""}>发送</button>
     `;
 
     bar.querySelector("#wb-attach-img-btn").onclick = () => {
@@ -1490,7 +1678,15 @@ export function createChatWorkbench(container, ctx) {
     };
     bar.querySelector("#wb-model-select").onchange = (e) => {
       state.model = e.target.value;
+      writePref(MODEL_PREF_KEY, curH, state.model);
     };
+    const effSel = bar.querySelector("#wb-effort-select");
+    if (effSel) {
+      effSel.onchange = (e) => {
+        state.effort = e.target.value;
+        writePref(EFFORT_PREF_KEY, curH, state.effort);
+      };
+    }
     bar.querySelector("#wb-skip-perms").onchange = (e) => {
       state.dangerouslySkipPermissions = e.target.checked;
     };
