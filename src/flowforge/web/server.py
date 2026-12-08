@@ -62,6 +62,7 @@ from flowforge.web.threads import (
     resolve_thread_cwd,
     resolve_thread_entry,
 )
+from flowforge.web.traces import attach_traces_to_turns, traces_dir_for_config
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CONFIG_KEY: web.AppKey[FlowForgeConfig] = web.AppKey("config", FlowForgeConfig)
@@ -623,13 +624,17 @@ def create_app(
         meta = store.read_meta()
         conv_id = meta["conversation_id"]
         entry = resolve_thread_entry(cfg.threads_file, meta.get("thread_name") or conv_id)
+        tname = entry["name"] if isinstance(entry, dict) else meta.get("thread_name")
+        tdir = traces_dir_for_config(cfg)
         ledger_raw = entry.get("ledger_file") if isinstance(entry, dict) else None
         if is_ra_enabled(cfg) and isinstance(ledger_raw, str) and ledger_raw and Path(ledger_raw).is_file():
+            items = load_canonical_turns_as_ffa(Path(ledger_raw), conv_id)
+            items = attach_traces_to_turns(items, traces_dir=tdir, thread_name=tname, conversation_id=conv_id)
             return web.json_response(
                 {
                     "conversation_id": conv_id,
                     "source": "canonical_ledger",
-                    "items": load_canonical_turns_as_ffa(Path(ledger_raw), conv_id),
+                    "items": items,
                     "error": None,
                 }
             )
@@ -639,11 +644,13 @@ def create_app(
                 agy_data_dir=cfg.agy_data_dir,
                 log_dir=cfg.protocol_log_dir,
             )
+            items = [t.as_dict() for t in turns]
+            items = attach_traces_to_turns(items, traces_dir=tdir, thread_name=tname, conversation_id=conv_id)
             return web.json_response(
                 {
                     "conversation_id": conv_id,
                     "source": "agy_transcript",
-                    "items": [t.as_dict() for t in turns],
+                    "items": items,
                     "error": None,
                 }
             )
@@ -858,9 +865,10 @@ def create_app(
         conv_id = validate_conversation_id(request.match_info["conv_id"])
         runtime = run_manager.get_conversation_status(conv_id)
         entry = resolve_thread_entry(cfg.threads_file, conv_id)
+        tdir = traces_dir_for_config(cfg)
         if entry is not None:
             ledger_raw = entry.get("ledger_file")
-            if is_ra_enabled(cfg):
+            if is_ra_enabled(cfg) and not runtime.get("active") and not run_manager.is_thread_active(entry):
                 loop = asyncio.get_running_loop()
                 try:
                     await loop.run_in_executor(None, lambda: ra_sync_thread(cfg, entry["name"]))
@@ -870,6 +878,7 @@ def create_app(
                     pass
             if isinstance(ledger_raw, str) and ledger_raw and Path(ledger_raw).is_file():
                 items = load_canonical_turns_as_ffa(Path(ledger_raw), conv_id)
+                items = attach_traces_to_turns(items, traces_dir=tdir, thread_name=entry["name"], conversation_id=conv_id)
                 return web.json_response(
                     {
                         "conversation_id": conv_id,
@@ -887,13 +896,20 @@ def create_app(
                 agy_data_dir=cfg.agy_data_dir,
                 log_dir=cfg.protocol_log_dir,
             )
+            items = [t.as_dict() for t in turns]
+            items = attach_traces_to_turns(
+                items,
+                traces_dir=tdir,
+                thread_name=entry["name"] if entry else None,
+                conversation_id=conv_id,
+            )
             return web.json_response(
                 {
                     "conversation_id": conv_id,
                     "thread_name": entry["name"] if entry else None,
                     "active_harness": entry.get("active_harness", "agy") if entry else "agy",
                     "source": "transcript",
-                    "items": [t.as_dict() for t in turns],
+                    "items": items,
                     "runtime": runtime,
                     "error": None,
                 }

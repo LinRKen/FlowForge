@@ -272,6 +272,7 @@ def run_harness_turn(
             thread_entry=thread_entry,
             mode=mode,
             model=model,
+            effort=effort,
             dangerously_skip_permissions=dangerously_skip_permissions,
             print_timeout=print_timeout,
             warn_after=warn_after,

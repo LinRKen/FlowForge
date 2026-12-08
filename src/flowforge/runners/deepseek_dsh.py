@@ -47,7 +47,7 @@ def run_dsh_turn(
         )
 
     cmd = [binary, "--resume", conversation_id, "--print", prompt]
-    state: dict[str, Any] = {"response_text": "", "error": None, "usage": None}
+    state: dict[str, Any] = {"response_text": "", "error": None, "usage": None, "step_idx": 0}
 
     def _on_line(raw_line: str) -> None:
         s = raw_line.strip()
@@ -56,6 +56,37 @@ def run_dsh_turn(
         if s.startswith("{"):
             try:
                 ev = json.loads(s)
+                rtxt = ev.get("reasoning_content") or ev.get("thinking")
+                if isinstance(rtxt, str) and rtxt.strip():
+                    state["step_idx"] += 1
+                    if on_event:
+                        on_event(
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "thought",
+                                    "step_index": f"dsh-thought-{state['step_idx']}",
+                                    "text": rtxt.strip(),
+                                },
+                            }
+                        )
+                tname = ev.get("tool_name")
+                if isinstance(tname, str) and tname.strip():
+                    state["step_idx"] += 1
+                    params = ev.get("parameters") if isinstance(ev.get("parameters"), dict) else {}
+                    if on_event:
+                        on_event(
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "tool",
+                                    "step_index": state["step_idx"],
+                                    "tool_name": tname.strip(),
+                                    "state": str(ev.get("state") or "ACTIVE"),
+                                    "tool_info": {"name": tname.strip(), "parameters": params},
+                                },
+                            }
+                        )
                 txt = ev.get("text") or ev.get("content") or ev.get("response")
                 if isinstance(txt, str) and txt:
                     state["response_text"] = txt
