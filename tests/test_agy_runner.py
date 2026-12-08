@@ -187,3 +187,54 @@ print(json.dumps({"event": "result", "result": {"conversation_id": conv, "status
             self.assertGreaterEqual(len(warnings), 1)
             self.assertEqual(warnings[0]["warn_after"], "0.1s")
             self.assertIn("进程仍在继续执行", warnings[0]["message"])
+
+    def test_effort_passed_unless_model_slug_already_encodes_tier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            fake_agy = _write_fake_agy(
+                root,
+                """
+import json
+conv = "conv-eff"
+print(json.dumps({"event": "init", "conversation_id": conv}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 0, "state": "DONE", "step_type": "user_input"}}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "ok"}}), flush=True)
+print(json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": "ok"}}), flush=True)
+""",
+            )
+            r1 = run_prompt(
+                "Base non-orchestrator slug check",
+                conversation_id="conv-eff",
+                cwd=root,
+                agy_executable=str(fake_agy),
+                log_dir=root / "logs",
+                model="gemini-4-neon",
+                effort="high",
+            )
+            self.assertEqual(r1.outcome, "completed")
+            self.assertIn("--effort", r1.command)
+            self.assertEqual(r1.command[r1.command.index("--effort") + 1], "high")
+
+            r2 = run_prompt(
+                "Orchestrator check",
+                conversation_id="conv-eff",
+                cwd=root,
+                agy_executable=str(fake_agy),
+                log_dir=root / "logs",
+                model="gemini-pro-orchestrator-neon",
+                effort="high",
+            )
+            self.assertEqual(r2.outcome, "completed")
+            self.assertNotIn("--effort", r2.command)
+
+            r3 = run_prompt(
+                "Variant slug check",
+                conversation_id="conv-eff",
+                cwd=root,
+                agy_executable=str(fake_agy),
+                log_dir=root / "logs",
+                model="gemini-4-neon-high",
+                effort="low",
+            )
+            self.assertEqual(r3.outcome, "completed")
+            self.assertNotIn("--effort", r3.command)

@@ -133,6 +133,7 @@ def run_prompt(
     timezone: ZoneInfo = LOG_TIMEZONE,
     mode: str | None = None,
     model: str | None = None,
+    effort: str | None = None,
     dangerously_skip_permissions: bool = False,
     print_timeout: str | None = None,
     warn_after: str | None = None,
@@ -160,6 +161,15 @@ def run_prompt(
         command_list.extend(["--mode", mode])
     if model is not None:
         command_list.extend(["--model", model])
+    if effort is not None:
+        eff_clean = effort.strip().lower()
+        model_lower = model.strip().lower() if model else ""
+        model_has_suffix = bool(
+            model_lower.endswith(("-low", "-medium", "-high", "-xhigh", "-max"))
+        )
+        model_is_orchestrator = "orchestrator" in model_lower
+        if eff_clean and not model_has_suffix and not model_is_orchestrator:
+            command_list.extend(["--effort", eff_clean])
     if print_timeout is not None:
         command_list.extend(["--print-timeout", print_timeout])
     if dangerously_skip_permissions:

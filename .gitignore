@@ -3,6 +3,7 @@ runtime/runs/
 runtime/plans/
 runtime/history/
 runtime/uploads/
+runtime/traces/
 config.yaml
 __pycache__/
 *.py[cod]

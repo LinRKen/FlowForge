@@ -30,6 +30,7 @@ from flowforge.executor.engine import (
 from flowforge.executor.plan import load_plan, validate_plan_mapping
 from flowforge.executor.state import RunStore
 from flowforge.web.threads import resolve_thread_entry
+from flowforge.web.traces import TurnTraceCollector, append_trace_record, traces_dir_for_config
 
 
 class RunManager:
@@ -529,11 +530,21 @@ class RunManager:
         thread_name = str(thread_entry.get("name") or "") if isinstance(thread_entry, dict) else ""
 
         stamp = datetime.now(eff_cfg.timezone).strftime("%Y%m%d-%H%M%S")
+        started_at_iso = datetime.now(eff_cfg.timezone).isoformat(timespec="seconds")
         turn_id = f"chat-{stamp}-{uuid4().hex[:6]}"
         ready = threading.Event()
         errors: list[BaseException] = []
+        collector = TurnTraceCollector(
+            trace_id=turn_id,
+            conversation_id=conv_id,
+            harness=eff_harness,
+            prompt=prompt,
+            thread_name=thread_name or None,
+            started_at=started_at_iso,
+        )
 
         def _on_event(ev: dict[str, Any]) -> None:
+            collector.ingest_event(ev)
             self._publish_conv(
                 conv_id,
                 {
@@ -577,6 +588,17 @@ class RunManager:
                     on_event=_on_event,
                     on_process=lambda proc: self._set_conv_process(conv_id, proc),
                 )
+                try:
+                    rec = collector.build_record(
+                        response_text=res.response_text,
+                        completed_at=res.completed_at,
+                        duration_seconds=res.duration_seconds,
+                        outcome=res.outcome,
+                    )
+                    if rec is not None:
+                        append_trace_record(traces_dir_for_config(eff_cfg), rec)
+                except Exception:
+                    pass
                 sync_info: dict[str, Any] | None = None
                 if thread_name and is_ra_enabled(eff_cfg) and res.outcome == "completed":
                     try:
@@ -604,6 +626,15 @@ class RunManager:
                 )
             except BaseException as exc:
                 errors.append(exc)
+                try:
+                    rec = collector.build_record(
+                        completed_at=datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
+                        outcome="failed",
+                    )
+                    if rec is not None:
+                        append_trace_record(traces_dir_for_config(eff_cfg), rec)
+                except Exception:
+                    pass
                 self._publish_conv(
                     conv_id,
                     {
@@ -706,6 +737,29 @@ class RunManager:
                 "pid": None,
             }
 
+        review_started_at = datetime.now(eff_cfg.timezone).isoformat(timespec="seconds")
+        collector = TurnTraceCollector(
+            trace_id=review_id,
+            conversation_id=final_conv_id,
+            harness=eff_harness,
+            prompt=prompt,
+            thread_name=resolved_tname,
+            started_at=review_started_at,
+        )
+
+        def _on_review_event(ev: dict[str, Any]) -> None:
+            collector.ingest_event(ev)
+            self._publish_conv(
+                final_conv_id,
+                {
+                    "type": "stream_event",
+                    "turn_id": review_id,
+                    "source": "plan_review",
+                    "harness": eff_harness,
+                    "payload": ev,
+                },
+            )
+
         try:
             self._publish_conv(
                 final_conv_id,
@@ -732,8 +786,20 @@ class RunManager:
                 dangerously_skip_permissions=False,
                 print_timeout=eff_cfg.print_timeout,
                 warn_after=eff_cfg.agy_warn_after,
+                on_event=_on_review_event,
                 on_process=lambda proc: self._set_conv_process(final_conv_id, proc),
             )
+            try:
+                rec = collector.build_record(
+                    response_text=res.response_text,
+                    completed_at=res.completed_at,
+                    duration_seconds=res.duration_seconds,
+                    outcome=res.outcome,
+                )
+                if rec is not None:
+                    append_trace_record(traces_dir_for_config(eff_cfg), rec)
+            except Exception:
+                pass
             if resolved_tname and is_ra_enabled(eff_cfg) and res.outcome == "completed":
                 try:
                     ra_sync_thread(eff_cfg, resolved_tname, from_harness=eff_harness)
