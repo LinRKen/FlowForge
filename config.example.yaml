@@ -1,0 +1,20 @@
+agy:
+  executable: agy
+  data_dir: "~/.gemini/antigravity-cli"
+  mode: null
+  model: null
+  dangerously_skip_permissions: false
+  print_timeout: null
+  warn_after: 15m
+
+paths:
+  protocol_logs: logs
+  runs: runtime/runs
+  plans: runtime/plans
+  threads_file: null
+
+web:
+  host: 127.0.0.1
+  port: 8765
+
+timezone: Asia/Shanghai

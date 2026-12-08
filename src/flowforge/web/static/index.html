@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FlowForge-agy (FFa) 控制台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">FFa</span>
+      <div>
+        <h1>FlowForge-agy 控制台</h1>
+        <p id="meta-summary" class="muted">加载环境信息...</p>
+      </div>
+    </div>
+    <nav class="nav-tabs" aria-label="主视图切换">
+      <button id="btn-ui-reload" class="btn btn-sm btn-primary hidden" type="button" style="margin-right:6px;">界面已更新 · 点击刷新</button>
+      <button id="tab-chat" class="nav-btn active" data-view="chat">对话工作台</button>
+      <button id="tab-studio" class="nav-btn" data-view="studio">计划编排</button>
+      <button id="tab-monitor" class="nav-btn" data-view="monitor">任务控制台</button>
+    </nav>
+  </header>
+
+  <main class="main-shell">
+    <section id="view-chat" class="view active"></section>
+    <section id="view-studio" class="view"></section>
+    <section id="view-monitor" class="view"></section>
+  </main>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-title">对话框</h2>
+        <button id="modal-close" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js?v=8"></script>
+</body>
+</html>
