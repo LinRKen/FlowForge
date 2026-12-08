@@ -604,6 +604,30 @@ class MultiHarnessExecutorTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["prompt"], "HOLD_OPEN")
 
+    def test_non_agy_warn_after_emits_periodic_timeout_warning(self) -> None:
+        events: list[dict] = []
+        res = run_harness_turn(
+            "codex",
+            "HOLD_OPEN",
+            conversation_id="019d0000-0000-7000-8000-000000000001",
+            cwd=self.proj_cwd,
+            config=self.cfg,
+            mode="auto",
+            model="yundu/gpt-6.2-sol",
+            dangerously_skip_permissions=True,
+            warn_after="0.3s",
+            print_timeout=None,
+            on_event=events.append,
+        )
+        self.assertEqual(res.outcome, "completed")
+        warnings = [ev for ev in events if ev.get("event") == "timeout_warning"]
+        self.assertGreaterEqual(len(warnings), 2)
+        for w in warnings:
+            self.assertEqual(w.get("warn_after"), "0.3s")
+            self.assertEqual(w.get("conversation_id"), "019d0000-0000-7000-8000-000000000001")
+            self.assertGreater(w.get("elapsed_seconds", 0), 0)
+            self.assertIn("超过警告阈值 0.3s", w.get("message", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

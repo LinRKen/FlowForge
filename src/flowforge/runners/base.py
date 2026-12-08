@@ -123,19 +123,36 @@ def run_streaming_cli(
     timeout_secs = parse_duration_seconds(print_timeout)
     stop_timers = threading.Event()
     timed_out = threading.Event()
+    warn_lock = threading.Lock()
+    warn_timer: threading.Timer | None = None
 
     def _warn_cb() -> None:
-        if stop_timers.is_set() or proc.poll() is not None:
-            return
+        nonlocal warn_timer
+        with warn_lock:
+            if stop_timers.is_set() or proc.poll() is not None:
+                return
+            elapsed = max(0.0, time.monotonic() - t0)
         if on_event is not None:
             on_event(
                 {
-                    "event": "warn_after",
+                    "event": "timeout_warning",
+                    "conversation_id": conversation_id,
                     "harness": harness,
-                    "elapsed_seconds": round(time.monotonic() - t0, 1),
-                    "message": f"{harness} 回合执行耗时较长，仍在运行中（不会自动终止进程）。",
+                    "elapsed_seconds": round(elapsed, 2),
+                    "warn_after": warn_after,
+                    "message": (
+                        f"{harness} 本轮已运行 {round(elapsed, 1)}s（超过警告阈值 {warn_after}），"
+                        "进程仍在继续执行，未自动中断；如需人工干预请点击「停止 (SIGINT)」。"
+                    ),
                 }
             )
+        if warn_secs:
+            with warn_lock:
+                if not stop_timers.is_set() and proc.poll() is None:
+                    nxt = threading.Timer(warn_secs, _warn_cb)
+                    nxt.daemon = True
+                    warn_timer = nxt
+                    nxt.start()
 
     def _timeout_cb() -> None:
         if stop_timers.is_set() or proc.poll() is not None:
@@ -146,11 +163,12 @@ def run_streaming_cli(
         except OSError:
             pass
 
-    warn_timer = threading.Timer(warn_secs, _warn_cb) if warn_secs else None
+    if warn_secs:
+        initial_warn = threading.Timer(warn_secs, _warn_cb)
+        initial_warn.daemon = True
+        warn_timer = initial_warn
+        initial_warn.start()
     to_timer = threading.Timer(timeout_secs, _timeout_cb) if timeout_secs else None
-    if warn_timer:
-        warn_timer.daemon = True
-        warn_timer.start()
     if to_timer:
         to_timer.daemon = True
         to_timer.start()
@@ -161,9 +179,10 @@ def run_streaming_cli(
                 line_handler(raw_line)
         rc = proc.wait()
     finally:
-        stop_timers.set()
-        if warn_timer:
-            warn_timer.cancel()
+        with warn_lock:
+            stop_timers.set()
+            if warn_timer:
+                warn_timer.cancel()
         if to_timer:
             to_timer.cancel()
         stderr_thread.join(timeout=2.0)
