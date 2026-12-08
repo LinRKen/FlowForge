@@ -58,7 +58,7 @@ def available_harnesses(config: FlowForgeConfig) -> list[str]:
 
 def _ra_subprocess_env(config: FlowForgeConfig) -> dict[str, str]:
     env = os.environ.copy()
-    env["PATH"] = f"/home/lrk/.local/bin:/usr/local/bin:/usr/bin:/bin:{env.get('PATH', '')}"
+    env["PATH"] = f"{Path.home() / '.local' / 'bin'}:/usr/local/bin:/usr/bin:/bin:{env.get('PATH', '')}"
     data = load_ra_config_data(config)
     if data and isinstance(data.get("profiles"), dict):
         cx = data["profiles"].get("codex")

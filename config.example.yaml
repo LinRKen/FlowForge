@@ -13,6 +13,10 @@ paths:
   plans: runtime/plans
   threads_file: null
 
+ra:
+  harness_config: null
+  thread_bin: null
+
 web:
   host: 127.0.0.1
   port: 8765

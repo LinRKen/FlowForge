@@ -22,7 +22,7 @@ def resolve_binary(binary: str) -> str | None:
     if os.path.sep in binary or "/" in binary:
         p = Path(os.path.expanduser(binary))
         return str(p) if p.is_file() and os.access(p, os.X_OK) else None
-    extra_path = f"/home/lrk/.local/bin:/usr/local/bin:{os.environ.get('PATH', '')}"
+    extra_path = f"{Path.home() / '.local' / 'bin'}:/usr/local/bin:{os.environ.get('PATH', '')}"
     return shutil.which(binary, path=extra_path)
 
 
@@ -88,7 +88,7 @@ def run_streaming_cli(
     t0 = time.monotonic()
 
     env = os.environ.copy()
-    env["PATH"] = f"/home/lrk/.local/bin:/usr/local/bin:/usr/bin:/bin:{env.get('PATH', '')}"
+    env["PATH"] = f"{Path.home() / '.local' / 'bin'}:/usr/local/bin:/usr/bin:/bin:{env.get('PATH', '')}"
     if env_overrides:
         env.update(env_overrides)
 
