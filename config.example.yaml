@@ -5,6 +5,7 @@ agy:
   model: null
   dangerously_skip_permissions: false
   print_timeout: null
+  warn_after: 15m
 
 paths:
   protocol_logs: logs
