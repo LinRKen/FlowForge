@@ -111,7 +111,7 @@ class WebApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_static_meta_templates_and_plans_crud(self) -> None:
         r_idx = await self.client.get("/")
         self.assertEqual(r_idx.status, 200)
-        self.assertIn("FlowForge-agy", await r_idx.text())
+        self.assertIn("FlowForge", await r_idx.text())
 
         r_js = await self.client.get("/static/app.js")
         self.assertEqual(r_js.status, 200)

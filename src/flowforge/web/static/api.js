@@ -57,6 +57,22 @@ export function connectConversationStream(convId, { onEvent, onError }) {
   return () => es.close();
 }
 
+export function connectRoomStream(roomId, { onEvent, onError }) {
+  const es = new EventSource(`/api/rooms/${encodeURIComponent(roomId)}/stream`);
+  es.onmessage = (msg) => {
+    try {
+      const parsed = JSON.parse(msg.data);
+      onEvent(parsed);
+    } catch {
+      // ignore unparseable frame
+    }
+  };
+  es.onerror = (err) => {
+    if (onError) onError(err);
+  };
+  return () => es.close();
+}
+
 export function esc(val) {
   return String(val ?? "")
     .replace(/&/g, "&amp;")

@@ -18,6 +18,7 @@ from flowforge.agy.ids import validate_conversation_id
 from flowforge.config import ALLOWED_AGY_MODES, FlowForgeConfig
 from flowforge.ra_bridge import is_ra_enabled, sync_thread as ra_sync_thread
 from flowforge.runners import run_harness_turn
+from flowforge.teamwork.blackboard import maybe_refresh_group_blackboard
 from flowforge.executor.engine import (
     ExecutorError,
     RunConflictError,
@@ -29,7 +30,9 @@ from flowforge.executor.engine import (
 )
 from flowforge.executor.plan import load_plan, validate_plan_mapping
 from flowforge.executor.state import RunStore
-from flowforge.web.threads import resolve_thread_entry
+from flowforge.web.chats import bind_initial_agy_session, ensure_chat_harness_config, resolve_any_thread_entry, touch_chat_updated_at
+from flowforge.web.checkpoints import capture_turn_before, clear_pre_rewind_backup, finalize_turn_checkpoint
+from flowforge.web.threads import rebind_ra_agy_session, resolve_thread_entry
 from flowforge.web.traces import TurnTraceCollector, append_trace_record, traces_dir_for_config
 
 
@@ -52,6 +55,11 @@ class RunManager:
         self._conv_procs: dict[str, subprocess.Popen[str]] = {}
         self._conv_history: dict[str, deque[dict[str, Any]]] = {}
         self._conv_subscribers: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]] = {}
+        self._external_active_threads: dict[str, dict[str, Any]] = {}
+        self._on_chat_idle_cb: Callable[[str], None] | None = None
+
+    def set_on_chat_idle(self, cb: Callable[[str], None] | None) -> None:
+        self._on_chat_idle_cb = cb
 
     def is_active(self, run_id: str) -> bool:
         with self._lock:
@@ -70,6 +78,13 @@ class RunManager:
         """Check whether a logical thread or any of its bound sessions is currently active."""
         if not thread_entry:
             return False
+        tname = thread_entry.get("name")
+        with self._lock:
+            if isinstance(tname, str) and tname and tname in self._external_active_threads:
+                return True
+            for slot in self._conv_active.values():
+                if isinstance(tname, str) and tname and slot.get("thread_name") == tname:
+                    return True
         sids: set[str] = set()
         if isinstance(thread_entry.get("conversation_id"), str) and thread_entry["conversation_id"]:
             sids.add(thread_entry["conversation_id"])
@@ -86,6 +101,52 @@ class RunManager:
                 continue
         return False
 
+    def try_acquire_external_thread_slot(
+        self,
+        thread_name: str,
+        *,
+        kind: str,
+        run_id: str,
+        harness: str,
+        cwd: str,
+        prompt: str,
+    ) -> bool:
+        """Reserve an exclusive logical thread slot for a War Room branch turn."""
+        cleaned = str(thread_name or "").strip()
+        if not cleaned:
+            return False
+        with self._lock:
+            if cleaned in self._external_active_threads:
+                return False
+            for slot in self._conv_active.values():
+                if slot.get("thread_name") == cleaned:
+                    return False
+            entry = resolve_any_thread_entry(self.config, cleaned)
+            if entry is not None and self.is_thread_active(entry):
+                return False
+            self._external_active_threads[cleaned] = {
+                "kind": kind,
+                "run_id": run_id,
+                "thread_name": cleaned,
+                "harness": harness,
+                "cwd": cwd,
+                "prompt": prompt,
+                "started_at": datetime.now(self.config.timezone).isoformat(timespec="seconds"),
+            }
+            return True
+
+    def release_external_thread_slot(self, thread_name: str, *, run_id: str | None = None) -> None:
+        cleaned = str(thread_name or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            cur = self._external_active_threads.get(cleaned)
+            if cur is None:
+                return
+            if run_id is not None and cur.get("run_id") != run_id:
+                return
+            self._external_active_threads.pop(cleaned, None)
+
     def get_conversation_status(self, conversation_id: str) -> dict[str, Any]:
         conv_id = validate_conversation_id(conversation_id)
         with self._lock:
@@ -101,6 +162,27 @@ class RunManager:
             conv_ids = list(self._conv_active.keys())
         return {cid: self.get_conversation_status(cid) for cid in conv_ids}
 
+    def list_active_turn_summaries(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            items = list(self._conv_active.items())
+            procs = dict(self._conv_procs)
+        for cid, slot in items:
+            proc = procs.get(cid)
+            pid = proc.pid if (proc is not None and proc.poll() is None) else slot.get("pid")
+            tname = slot.get("thread_name")
+            out.append(
+                {
+                    "scope": slot.get("source") or "chat",
+                    "harness": str(slot.get("harness") or "agy"),
+                    "conversation_id": cid,
+                    "thread_name": tname,
+                    "label": str(tname or cid),
+                    "pid": pid,
+                }
+            )
+        return out
+
     def active_task_count(self) -> int:
         with self._lock:
             live_ids: set[int] = set()
@@ -110,7 +192,7 @@ class RunManager:
             for th in self._conv_threads.values():
                 if th.is_alive():
                     live_ids.add(id(th))
-            return max(len(live_ids), len(self._conv_active))
+            return max(len(live_ids), len(self._conv_active)) + len(self._external_active_threads)
 
     def _effective_config(self, overrides: dict[str, Any] | None = None) -> FlowForgeConfig:
         if not overrides:
@@ -528,6 +610,10 @@ class RunManager:
             or "agy"
         ).strip()
         thread_name = str(thread_entry.get("name") or "") if isinstance(thread_entry, dict) else ""
+        is_chat = isinstance(thread_entry, dict) and (
+            thread_entry.get("registry") == "chat" or thread_entry.get("thread_type") == "chat"
+        )
+        chat_hcfg = ensure_chat_harness_config(eff_cfg) if is_chat else None
 
         stamp = datetime.now(eff_cfg.timezone).strftime("%Y%m%d-%H%M%S")
         started_at_iso = datetime.now(eff_cfg.timezone).isoformat(timespec="seconds")
@@ -557,6 +643,13 @@ class RunManager:
             )
 
         def _worker() -> None:
+            pre_snap: dict[str, Any] | None = None
+            if is_chat and thread_name:
+                try:
+                    clear_pre_rewind_backup(eff_cfg, thread_name)
+                    pre_snap = capture_turn_before(eff_cfg, thread_name, resolved_cwd)
+                except Exception:
+                    pre_snap = None
             self._publish_conv(
                 conv_id,
                 {
@@ -583,11 +676,26 @@ class RunManager:
                     effort=effort,
                     images=images,
                     dangerously_skip_permissions=eff_cfg.dangerously_skip_permissions,
+                    enable_ui_questions=True,
+                    enable_skills=True,
                     print_timeout=eff_cfg.print_timeout,
                     warn_after=eff_cfg.agy_warn_after,
+                    turn_meta={
+                        "scope": "chat" if is_chat else "ra",
+                        "chat_id": thread_name or conv_id,
+                        "conv_id": conv_id,
+                        "thread_name": thread_name or None,
+                        "cwd": str(resolved_cwd),
+                        "mode": eff_cfg.agy_mode,
+                        "model": eff_cfg.agy_model,
+                        "effort": effort,
+                        "images": list(images or []),
+                    },
                     on_event=_on_event,
                     on_process=lambda proc: self._set_conv_process(conv_id, proc),
                 )
+                final_conv_id = res.conversation_id or conv_id
+                collector.conversation_id = final_conv_id
                 try:
                     rec = collector.build_record(
                         response_text=res.response_text,
@@ -599,17 +707,63 @@ class RunManager:
                         append_trace_record(traces_dir_for_config(eff_cfg), rec)
                 except Exception:
                     pass
-                sync_info: dict[str, Any] | None = None
-                if thread_name and is_ra_enabled(eff_cfg) and res.outcome == "completed":
+                if thread_name and eff_harness == "agy" and res.conversation_id and res.conversation_id != conv_id:
                     try:
-                        sync_info = ra_sync_thread(eff_cfg, thread_name, from_harness=eff_harness)
+                        if is_chat:
+                            bind_initial_agy_session(eff_cfg, thread_name, res.conversation_id)
+                        else:
+                            rebind_ra_agy_session(eff_cfg, thread_name, res.conversation_id)
+                    except Exception:
+                        pass
+                sync_info: dict[str, Any] | None = None
+                can_sync = bool(
+                    thread_name
+                    and res.outcome == "completed"
+                    and (not is_chat or (chat_hcfg is not None and (eff_harness != "agy" or final_conv_id != thread_name)))
+                )
+                if can_sync and is_ra_enabled(eff_cfg):
+                    try:
+                        sync_info = ra_sync_thread(
+                            eff_cfg,
+                            thread_name,
+                            from_harness=eff_harness,
+                            harness_config_override=chat_hcfg,
+                        )
                     except Exception:
                         sync_info = None
+                cp_summary: dict[str, Any] | None = None
+                if is_chat and thread_name and res.outcome == "completed" and pre_snap is not None:
+                    try:
+                        seq_val = (sync_info or {}).get("ledger_seq")
+                        if not isinstance(seq_val, int) or seq_val <= 0:
+                            fresh_entry = resolve_any_thread_entry(eff_cfg, thread_name)
+                            lf = fresh_entry.get("ledger_file") if isinstance(fresh_entry, dict) else None
+                            if isinstance(lf, str) and lf and Path(lf).is_file():
+                                seq_val = sum(1 for ln in Path(lf).read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+                        if isinstance(seq_val, int) and seq_val > 0:
+                            cp_summary = finalize_turn_checkpoint(
+                                eff_cfg,
+                                thread_name,
+                                resolved_cwd,
+                                pre_snap,
+                                seq=seq_val,
+                                turn_id=turn_id,
+                            )
+                    except Exception:
+                        cp_summary = None
+                if is_chat and thread_name:
+                    try:
+                        touch_chat_updated_at(eff_cfg, thread_name)
+                    except Exception:
+                        pass
+                if thread_entry and res.outcome == "completed":
+                    maybe_refresh_group_blackboard(eff_cfg, thread_entry)
                 self._publish_conv(
                     conv_id,
                     {
                         "type": "chat_end",
                         "turn_id": turn_id,
+                        "conversation_id": final_conv_id,
                         "source": "workbench",
                         "harness": eff_harness,
                         "thread_name": thread_name or None,
@@ -622,6 +776,7 @@ class RunManager:
                         "permission_denied_detected": res.permission_denied_detected,
                         "tool_errors": list(res.tool_errors),
                         "sync": sync_info,
+                        "checkpoint": cp_summary,
                     },
                 )
             except BaseException as exc:
@@ -661,6 +816,13 @@ class RunManager:
                         "harness": eff_harness,
                     },
                 )
+                cb = self._on_chat_idle_cb
+                if cb is not None:
+                    for key_id in {k for k in (thread_name, conv_id) if k}:
+                        try:
+                            cb(f"chat:{key_id}")
+                        except Exception:
+                            pass
 
         with self._lock:
             if self.is_conversation_active(conv_id) or (thread_entry and self.is_thread_active(thread_entry)):
@@ -786,6 +948,15 @@ class RunManager:
                 dangerously_skip_permissions=False,
                 print_timeout=eff_cfg.print_timeout,
                 warn_after=eff_cfg.agy_warn_after,
+                turn_meta={
+                    "scope": "plan_review",
+                    "conv_id": final_conv_id,
+                    "thread_name": resolved_tname,
+                    "cwd": str(resolved_cwd),
+                    "mode": "plan",
+                    "model": eff_cfg.agy_model,
+                    "effort": effort,
+                },
                 on_event=_on_review_event,
                 on_process=lambda proc: self._set_conv_process(final_conv_id, proc),
             )

@@ -214,7 +214,9 @@ class WebWorkbenchTests(unittest.IsolatedAsyncioTestCase):
         )
         end_ev = [e for e in received if e.get("type") == "chat_end"][0]
         self.assertEqual(end_ev["outcome"], "completed")
-        self.assertEqual(end_ev["response_text"], "Hello world")
+        self.assertTrue(end_ev["response_text"].startswith("Hello "))
+        self.assertIn("<ffa-ui-protocol>", end_ev["response_text"])
+        self.assertTrue(end_ev["response_text"].endswith("world"))
 
         # Compact while idle succeeds
         r_cmp = await self.client.post("/api/conversations/conv-wb-1/compact", json={})

@@ -1,4 +1,5 @@
 import { apiFetch, connectRunStream, esc, harnessBadgeHtml, readModelEffortSelection, syncModelEffortSelects } from "./api.js";
+import { mountGlobalMonitorsPanel } from "./monitors_ui.js";
 
 function statusBadge(status, active) {
   const label = active && status !== "running" ? `${status} (active)` : status;
@@ -49,6 +50,7 @@ export function createRunMonitor(container, ctx) {
     editDraft: null,
     editBreakpoints: new Set(),
     tuiCmdByConv: new Map(),
+    unsubMonitors: null,
   };
 
   function appendStreamLine(ev) {
@@ -700,7 +702,12 @@ export function createRunMonitor(container, ctx) {
   }
 
   function render() {
+    if (state.unsubMonitors) {
+      state.unsubMonitors();
+      state.unsubMonitors = null;
+    }
     container.innerHTML = `
+      <div id="global-monitors-panel"></div>
       <div class="grid-2">
         <div class="panel">
           <div class="panel-header">
@@ -735,6 +742,9 @@ export function createRunMonitor(container, ctx) {
     };
     renderRunsSidebar();
     renderMain();
+    state.unsubMonitors = mountGlobalMonitorsPanel(container.querySelector("#global-monitors-panel"), {
+      toast: (m, k) => ctx.toast(m, k),
+    });
   }
 
   return {
