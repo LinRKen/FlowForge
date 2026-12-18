@@ -1,0 +1,15 @@
+[Unit]
+Description=FlowForge-agy (FFa) Web Console Backend
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/lrk/FlowForge-agy
+ExecStart=/home/lrk/FlowForge-agy/desktop/wsl/run-flowforge-web.sh
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
