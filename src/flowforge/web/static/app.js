@@ -1,5 +1,8 @@
-import { apiFetch, esc } from "./api.js?v=77";
-import { createChatWorkbench } from "./chat_workbench.js?v=77";
+import { apiFetch, esc } from "./api.js?v=78";
+import { createChatWorkbench } from "./chat_workbench.js?v=78";
+import { createBuildView } from "./wb_build.js?v=78";
+import { createGitGraphView } from "./wb_git_graph.js?v=78";
+import { createTerminalDrawer } from "./wb_terminal.js?v=78";
 
 const THEME_KEY = "ffa.theme";
 const ACTIVE_VIEW_KEY = "ffa.active_view_v1";
@@ -11,7 +14,7 @@ const DEFAULT_GLOW_PREFS = Object.freeze({
   spinSec: 2.8,
   breatheSec: 2.2,
 });
-const VALID_VIEWS = new Set(["chat"]);
+const VALID_VIEWS = new Set(["chat", "build", "git"]);
 
 function clampGlowNum(val, min, max, fallback) {
   const n = Number(val);
@@ -94,7 +97,7 @@ function applyTheme(theme) {
   }
   const favicon = document.getElementById("app-favicon");
   if (favicon) {
-    favicon.setAttribute("href", next === "dark" ? "/static/favicon-dark.svg?v=77" : "/static/favicon-light.svg?v=77");
+    favicon.setAttribute("href", next === "dark" ? "/static/favicon-dark.svg?v=78" : "/static/favicon-light.svg?v=78");
   }
   if (typeof window !== "undefined" && window.ffaDesktop?.setTheme) {
     window.ffaDesktop.setTheme(next).catch(() => {});
@@ -659,7 +662,14 @@ async function bootstrap() {
   }
 
   const chatEl = document.getElementById("view-chat");
+  const buildEl = document.getElementById("view-build");
+  const gitEl = document.getElementById("view-git");
+  const termDrawerEl = document.getElementById("terminal-drawer");
+
   const chat = createChatWorkbench(chatEl, ctx);
+  const buildView = createBuildView(buildEl, ctx);
+  const gitView = createGitGraphView(gitEl, ctx);
+  const terminalDrawer = createTerminalDrawer(termDrawerEl, ctx);
 
   function switchView(name) {
     const viewName = VALID_VIEWS.has(name) ? name : "chat";
@@ -673,24 +683,39 @@ async function bootstrap() {
       b.classList.toggle("active", b.dataset.view === viewName);
     });
     chatEl.classList.toggle("active", viewName === "chat");
+    buildEl?.classList.toggle("active", viewName === "build");
+    gitEl?.classList.toggle("active", viewName === "git");
     syncCornerSettingsVisibility();
     if (viewName === "chat") {
       chat.onActivate();
     } else {
       chat.onDeactivate();
     }
+    if (viewName === "build") buildView.onActivate();
+    else buildView.onDeactivate();
+    if (viewName === "git") gitView.onActivate();
+    else gitView.onDeactivate();
   }
 
+  ctx.switchView = switchView;
+  ctx.openTerminalDrawer = (opts) => terminalDrawer.openWith(opts);
   ctx.openConversationInChat = async (convId) => {
     switchView("chat");
     await chat.selectConversation(convId);
   };
 
-  document.getElementById("tab-chat").onclick = () => {
-    switchView("chat");
-  };
+  document.getElementById("tab-chat").onclick = () => switchView("chat");
+  document.getElementById("tab-build")?.addEventListener("click", () => switchView("build"));
+  document.getElementById("tab-git")?.addEventListener("click", () => switchView("git"));
+  document.getElementById("btn-terminal-toggle")?.addEventListener("click", () => terminalDrawer.toggle());
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.key === "`") {
+      e.preventDefault();
+      terminalDrawer.toggle();
+    }
+  });
 
-  await chat.init();
+  await Promise.all([chat.init(), buildView.init(), gitView.init()]);
 
   if (isDesktop) {
     document.documentElement.classList.add("is-desktop-app");

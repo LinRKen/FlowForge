@@ -4683,3 +4683,356 @@ html[data-theme="dark"] .badge-interrupted {
   color: var(--accent);
   word-break: break-all;
 }
+
+/* Stage 4: Build View, Classic Git Graph, Terminal Drawer & Mobile Responsive UI */
+.build-shell {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+}
+
+.build-sidebar {
+  border-right: 1px solid var(--border);
+  padding: 14px;
+  overflow-y: auto;
+  background: var(--surface);
+}
+
+.build-main {
+  padding: 18px;
+  overflow-y: auto;
+}
+
+.build-proj-item {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.build-proj-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.build-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.build-kv-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  font-size: 12.5px;
+}
+
+.build-kv-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.build-wt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+
+.badge-sandbox-ws {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+  border: 1px solid rgba(37, 99, 235, 0.3);
+}
+
+.badge-sandbox-strict {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.badge-sandbox-host {
+  background: rgba(234, 88, 12, 0.16);
+  color: #c2410c;
+  border: 1px solid rgba(234, 88, 12, 0.45);
+  font-weight: 700;
+}
+
+.gg-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.gg-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.gg-backups-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 14px;
+  background: rgba(245, 158, 11, 0.08);
+  border-bottom: 1px solid var(--border);
+}
+
+.gg-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(360px, 1.1fr) minmax(320px, 1fr);
+}
+
+.gg-graph-pane {
+  border-right: 1px solid var(--border);
+  overflow: auto;
+  padding: 8px 12px;
+}
+
+.gg-pane-hint {
+  font-size: 11.5px;
+  margin-bottom: 8px;
+}
+
+.gg-canvas-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.gg-svg {
+  flex-shrink: 0;
+}
+
+.gg-rows {
+  flex: 1;
+  min-width: 0;
+}
+
+.gg-commit-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.gg-commit-row:hover {
+  background: var(--surface-2);
+}
+
+.gg-commit-row.is-to {
+  background: var(--accent-soft);
+}
+
+.gg-commit-row.is-from {
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.gg-sha {
+  font-size: 11.5px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.gg-subject {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gg-author, .gg-date {
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.gg-ref {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.gg-ref-head {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+}
+
+.gg-ref-backup {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.gg-diff-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 14px;
+}
+
+.gg-diff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.gg-diff-stat {
+  font-size: 11.5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  white-space: pre-wrap;
+  margin-bottom: 8px;
+}
+
+.gg-diff-pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+}
+
+.gg-diff-ln { display: block; }
+.gg-diff-add { color: #15803d; background: rgba(34, 197, 94, 0.12); }
+.gg-diff-del { color: #b91c1c; background: rgba(239, 68, 68, 0.12); }
+.gg-diff-hunk { color: var(--accent); font-weight: 600; }
+.gg-diff-hdr { font-weight: 700; }
+
+html[data-theme="dark"] .gg-diff-add { color: #86efac; }
+html[data-theme="dark"] .gg-diff-del { color: #fca5a5; }
+
+/* Embedded PTY Terminal Drawer */
+.term-drawer {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 290px;
+  z-index: 55;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-top: 2px solid var(--accent);
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.28);
+}
+
+.term-drawer.hidden {
+  display: none;
+}
+
+.term-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #1e293b;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  font-size: 12px;
+}
+
+.term-output {
+  flex: 1;
+  margin: 0;
+  padding: 8px 12px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.term-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #1e293b;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.term-cmd-input {
+  flex: 1;
+  background: #0f172a;
+  color: #f8fafc;
+  border-color: rgba(148, 163, 184, 0.3);
+  height: 30px;
+}
+
+/* Mobile / Tailscale Responsive Breakpoints (D8-1) */
+@media (max-width: 768px) {
+  .topbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .brand h1, #meta-info-btn {
+    display: none;
+  }
+  .workbench-layout {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .workbench-layout:not(.sidebar-collapsed) .wb-sidebar {
+    position: fixed;
+    left: 0;
+    top: 52px;
+    bottom: 0;
+    width: min(82vw, 310px);
+    z-index: 48;
+    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.2);
+  }
+  .sidebar-resizer, .ctx-minimap-rail {
+    display: none !important;
+  }
+  .build-shell, .gg-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ffa-q-option-btn, .ffa-q-submit-btn {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+  .term-drawer {
+    height: 46vh;
+  }
+}

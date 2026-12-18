@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FlowForge 控制台</title>
-  <link id="app-favicon" rel="icon" type="image/svg+xml" href="/static/favicon-light.svg?v=77" />
+  <link id="app-favicon" rel="icon" type="image/svg+xml" href="/static/favicon-light.svg?v=78" />
   <script>
     (function () {
       try {
@@ -12,14 +12,14 @@
         var next = t === "dark" ? "dark" : "light";
         document.documentElement.dataset.theme = next;
         var fav = document.getElementById("app-favicon");
-        if (fav) fav.href = next === "dark" ? "/static/favicon-dark.svg?v=77" : "/static/favicon-light.svg?v=77";
+        if (fav) fav.href = next === "dark" ? "/static/favicon-dark.svg?v=78" : "/static/favicon-light.svg?v=78";
       } catch (e) {
         document.documentElement.dataset.theme = "light";
       }
     })();
   </script>
   <link rel="stylesheet" href="/static/vendor/katex/katex.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=77" />
+  <link rel="stylesheet" href="/static/styles.css?v=78" />
 </head>
 <body>
   <header class="topbar">
@@ -67,9 +67,12 @@
 
     <nav class="nav-tabs nav-segmented" aria-label="主视图切换">
       <button id="tab-chat" class="nav-btn active" data-view="chat" type="button">工作台</button>
+      <button id="tab-build" class="nav-btn" data-view="build" type="button">Build 项目</button>
+      <button id="tab-git" class="nav-btn" data-view="git" type="button">Git Graph</button>
     </nav>
 
     <div class="topbar-actions">
+      <button id="btn-terminal-toggle" class="btn btn-sm btn-ghost" type="button" title="打开/收起嵌入式终端 (Ctrl+`)">终端</button>
       <div id="plugin-slots" class="plugin-slots"></div>
       <button id="btn-ui-reload" class="btn btn-sm btn-primary hidden" type="button">界面已更新 · 点击刷新</button>
       <button id="btn-theme-toggle" class="icon-btn" type="button" title="切换深色/浅色主题" aria-label="切换深色/浅色主题"></button>
@@ -80,7 +83,11 @@
 
   <main class="main-shell">
     <section id="view-chat" class="view active"></section>
+    <section id="view-build" class="view"></section>
+    <section id="view-git" class="view"></section>
   </main>
+
+  <section id="terminal-drawer" class="term-drawer hidden" aria-label="嵌入式终端"></section>
 
   <button id="btn-corner-settings" class="corner-settings-btn hidden" type="button" title="设置" aria-label="设置">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -99,6 +106,6 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script defer src="/static/vendor/katex/katex.min.js"></script>
-  <script type="module" src="/static/app.js?v=77"></script>
+  <script type="module" src="/static/app.js?v=78"></script>
 </body>
 </html>

@@ -8,6 +8,7 @@ from typing import Any, Callable
 from aiohttp import web
 
 from flowforge.build.bg_manager import BackgroundProcessManager
+from flowforge.build.git_graph import build_git_graph, compute_commit_diff, execute_git_action
 from flowforge.build.sandbox import is_bwrap_available
 from flowforge.build.vault import (
     BuildProjectConfig,
@@ -21,7 +22,8 @@ from flowforge.build.vault import (
 )
 from flowforge.build.workflows import evaluate_push_policy, list_workflow_presets
 from flowforge.build.worktree import WorktreeManager
-from flowforge.config import FlowForgeConfig
+from flowforge.config import REPOSITORY_ROOT, FlowForgeConfig
+from flowforge.web.terminal import handle_terminal_ws
 
 
 def build_vault_root_for_config(cfg: FlowForgeConfig) -> Path:
@@ -212,6 +214,56 @@ def register_build_routes(
     async def handle_bg_stop(request: web.Request) -> web.Response:
         proc_id = request.match_info["proc_id"]
         return web.json_response({"ok": True, "process": bg_mgr.stop(proc_id)})
+
+    # Stage 4: Classic Git Graph & arbitrary 2-commit diff
+    def _resolve_repo_for_git(request_or_body: Any, *, query_dict: Any = None) -> tuple[Path, str]:
+        q = query_dict if query_dict is not None else request_or_body
+        pid = str(q.get("project_id") or "").strip()
+        raw_repo = str(q.get("repo") or "").strip()
+        push_policy = "feature_auto"
+        if pid:
+            proj = _find_project(pid)
+            push_policy = proj.push_policy
+            if proj.local_repo:
+                return Path(proj.local_repo), push_policy
+        if raw_repo:
+            return Path(raw_repo), push_policy
+        return REPOSITORY_ROOT, push_policy
+
+    async def handle_git_graph(request: web.Request) -> web.Response:
+        repo_p, _ = _resolve_repo_for_git(request.query)
+        mode = str(request.query.get("mode") or "classic")
+        limit = int(request.query.get("limit") or 80)
+        return web.json_response(build_git_graph(repo_p, limit=limit, mode=mode))
+
+    async def handle_git_diff(request: web.Request) -> web.Response:
+        repo_p, _ = _resolve_repo_for_git(request.query)
+        to_ref = str(request.query.get("to") or request.query.get("to_ref") or "HEAD").strip()
+        from_ref = str(request.query.get("from") or request.query.get("from_ref") or "").strip() or None
+        return web.json_response(compute_commit_diff(repo_p, to_ref=to_ref, from_ref=from_ref))
+
+    async def handle_git_action(request: web.Request) -> web.Response:
+        body = await read_json_body(request)
+        repo_p, proj_policy = _resolve_repo_for_git(body)
+        res = execute_git_action(
+            repo_p,
+            action=str(body.get("action") or ""),
+            branch=body.get("branch"),
+            message=body.get("message"),
+            push_policy=str(body.get("push_policy") or proj_policy),
+            force=bool(body.get("force", False)),
+            allow_dangerous_override=bool(body.get("allow_dangerous_override", False)),
+            backup_ref=body.get("backup_ref"),
+        )
+        return web.json_response(res, status=200 if res.get("ok") else 409)
+
+    async def handle_terminal_ws_route(request: web.Request) -> web.WebSocketResponse:
+        return await handle_terminal_ws(request, default_cwd=REPOSITORY_ROOT)
+
+    app.router.add_get("/api/git/graph", handle_git_graph)
+    app.router.add_get("/api/git/diff", handle_git_diff)
+    app.router.add_post("/api/git/action", handle_git_action)
+    app.router.add_get("/api/terminal/ws", handle_terminal_ws_route)
 
     app.router.add_get("/api/build/workflows", handle_build_workflows)
     app.router.add_post("/api/build/push-check", handle_build_push_check)

@@ -499,26 +499,48 @@ def create_app(
 
     async def handle_room_question_answer(request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]
+        idem_key = str(request.headers.get("X-Idempotency-Key") or "").strip()
+        if idem_key:
+            cached = run_manager.state_db.get_idempotency_receipt(f"room-q-ans:{room_id}:{idem_key}")
+            if cached is not None:
+                return web.json_response({**cached, "idempotent_replay": True})
         body = await _read_json_body(request)
         answer = str(body.get("answer") or "")
         qid = str(body.get("question_id") or "").strip() or None
         model_by_harness = body.get("model_by_harness") if isinstance(body.get("model_by_harness"), dict) else None
         effort_by_harness = body.get("effort_by_harness") if isinstance(body.get("effort_by_harness"), dict) else None
-        return web.json_response(
-            teamwork.answer_room_question(
-                room_id,
-                answer,
-                question_id=qid,
-                model_by_harness=model_by_harness,
-                effort_by_harness=effort_by_harness,
-            )
+        res = teamwork.answer_room_question(
+            room_id,
+            answer,
+            question_id=qid,
+            model_by_harness=model_by_harness,
+            effort_by_harness=effort_by_harness,
         )
+        if idem_key and isinstance(res, dict):
+            run_manager.state_db.save_idempotency_receipt(
+                f"room-q-ans:{room_id}:{idem_key}",
+                scope=f"room:{room_id}",
+                response=res,
+            )
+        return web.json_response(res)
 
     async def handle_room_question_dismiss(request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]
+        idem_key = str(request.headers.get("X-Idempotency-Key") or "").strip()
+        if idem_key:
+            cached = run_manager.state_db.get_idempotency_receipt(f"room-q-dis:{room_id}:{idem_key}")
+            if cached is not None:
+                return web.json_response({**cached, "idempotent_replay": True})
         body = await _read_json_body(request)
         qid = str(body.get("question_id") or "").strip() or None
-        return web.json_response(teamwork.dismiss_room_question(room_id, question_id=qid))
+        res = teamwork.dismiss_room_question(room_id, question_id=qid)
+        if idem_key and isinstance(res, dict):
+            run_manager.state_db.save_idempotency_receipt(
+                f"room-q-dis:{room_id}:{idem_key}",
+                scope=f"room:{room_id}",
+                response=res,
+            )
+        return web.json_response(res)
 
     async def handle_room_pause(request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]
@@ -1355,6 +1377,11 @@ def create_app(
 
     async def handle_conversation_chat(request: web.Request) -> web.Response:
         conv_id = validate_conversation_id(request.match_info["conv_id"])
+        idem_key = str(request.headers.get("X-Idempotency-Key") or "").strip()
+        if idem_key:
+            cached = run_manager.state_db.get_idempotency_receipt(f"chat:{conv_id}:{idem_key}")
+            if cached is not None:
+                return web.json_response({**cached, "idempotent_replay": True})
         body = await _read_json_body(request)
         prompt = body.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
@@ -1394,14 +1421,19 @@ def create_app(
             images=images,
             thread_entry=entry,
         )
-        return web.json_response(
-            {
-                "turn_id": turn_id,
-                "conversation_id": conv_id,
-                "harness": harness.strip(),
-                "runtime": run_manager.get_conversation_status(conv_id),
-            }
-        )
+        resp_payload = {
+            "turn_id": turn_id,
+            "conversation_id": conv_id,
+            "harness": harness.strip(),
+            "runtime": run_manager.get_conversation_status(conv_id),
+        }
+        if idem_key:
+            run_manager.state_db.save_idempotency_receipt(
+                f"chat:{conv_id}:{idem_key}",
+                scope=f"conv:{conv_id}",
+                response=resp_payload,
+            )
+        return web.json_response(resp_payload)
 
     async def handle_conversation_interrupt(request: web.Request) -> web.Response:
         conv_id = validate_conversation_id(request.match_info["conv_id"])
