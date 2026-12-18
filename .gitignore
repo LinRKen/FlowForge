@@ -4,6 +4,13 @@ runtime/plans/
 runtime/history/
 runtime/uploads/
 runtime/traces/
+runtime/chats/
+runtime/monitors/
+runtime/plugins/
+runtime/rooms/
+runtime/ssh-ctl/
 config.yaml
 __pycache__/
 *.py[cod]
+desktop/node_modules/
+desktop/dist/
