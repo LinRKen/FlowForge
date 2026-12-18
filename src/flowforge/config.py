@@ -15,7 +15,9 @@ from flowforge.defaults import (
     DEFAULT_AGY_EXECUTABLE,
     DEFAULT_LOG_DIR,
     DEFAULT_PLANS_DIR,
+    DEFAULT_RULES_DIR,
     DEFAULT_RUNS_DIR,
+    DEFAULT_SKILLS_DIR,
     DEFAULT_WEB_HOST,
     DEFAULT_WEB_PORT,
     LOG_TIMEZONE,
@@ -66,12 +68,15 @@ class FlowForgeConfig:
     protocol_log_dir: Path = DEFAULT_LOG_DIR
     runs_dir: Path = DEFAULT_RUNS_DIR
     plans_dir: Path = DEFAULT_PLANS_DIR
+    skills_dir: Path = DEFAULT_SKILLS_DIR
+    rules_dir: Path = DEFAULT_RULES_DIR
     threads_file: Path | None = None
     ra_harness_config: Path | None = None
     ra_thread_bin: Path | None = None
     web_host: str = DEFAULT_WEB_HOST
     web_port: int = DEFAULT_WEB_PORT
     timezone: ZoneInfo = LOG_TIMEZONE
+    plugins: tuple[Path, ...] = ()
 
 
 DEFAULT_CONFIG = FlowForgeConfig()
@@ -137,7 +142,7 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     if raw is None:
         raw = {}
     root = _mapping(raw, "configuration")
-    _check_keys(root, {"agy", "paths", "ra", "web", "timezone"}, "top-level")
+    _check_keys(root, {"agy", "paths", "ra", "web", "timezone", "plugins"}, "top-level")
 
     agy = _mapping(root.get("agy", {}), "agy")
     _check_keys(
@@ -175,10 +180,12 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
         parse_duration_seconds(warn_after)
 
     paths = _mapping(root.get("paths", {}), "paths")
-    _check_keys(paths, {"protocol_logs", "runs", "plans", "threads_file"}, "paths")
+    _check_keys(paths, {"protocol_logs", "runs", "plans", "threads_file", "skills_dir", "rules_dir"}, "paths")
     log_dir = _path(paths.get("protocol_logs"), "paths.protocol_logs", DEFAULT_LOG_DIR)
     runs_dir = _path(paths.get("runs"), "paths.runs", DEFAULT_RUNS_DIR)
     plans_dir = _path(paths.get("plans"), "paths.plans", DEFAULT_PLANS_DIR)
+    skills_dir = _path(paths.get("skills_dir"), "paths.skills_dir", DEFAULT_SKILLS_DIR)
+    rules_dir = _path(paths.get("rules_dir"), "paths.rules_dir", DEFAULT_RULES_DIR)
     threads_file = _optional_path(paths.get("threads_file"), "paths.threads_file")
 
     ra_cfg = _mapping(root.get("ra", {}), "ra")
@@ -203,6 +210,18 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
     except ZoneInfoNotFoundError as exc:
         raise ConfigError(f"unknown timezone: {timezone_name!r}") from exc
 
+    raw_plugins = root.get("plugins", [])
+    if raw_plugins is None:
+        raw_plugins = []
+    if not isinstance(raw_plugins, list):
+        raise ConfigError("plugins must be a list of directory paths")
+    plugin_paths: list[Path] = []
+    for idx, item in enumerate(raw_plugins):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"plugins[{idx}] must be a non-empty path string")
+        p = Path(item.strip()).expanduser()
+        plugin_paths.append(p if p.is_absolute() else (REPOSITORY_ROOT / p).resolve())
+
     return FlowForgeConfig(
         agy_executable=executable.strip(),
         agy_data_dir=agy_data_dir,
@@ -214,10 +233,13 @@ def load_config(path: Path | str | None = None) -> FlowForgeConfig:
         protocol_log_dir=log_dir,
         runs_dir=runs_dir,
         plans_dir=plans_dir,
+        skills_dir=skills_dir,
+        rules_dir=rules_dir,
         threads_file=threads_file,
         ra_harness_config=ra_harness_config,
         ra_thread_bin=ra_thread_bin,
         web_host=web_host.strip(),
         web_port=web_port,
         timezone=timezone,
+        plugins=tuple(plugin_paths),
     )

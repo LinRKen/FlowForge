@@ -72,8 +72,11 @@ def run_ra_thread_json(
     args: list[str],
     *,
     timeout: float = 120.0,
+    harness_config_override: Path | None = None,
 ) -> dict[str, Any]:
     hcfg, tbin = resolve_ra_paths(config)
+    if harness_config_override is not None:
+        hcfg = Path(harness_config_override).expanduser().resolve()
     if tbin is None or not tbin.is_file():
         raise FileNotFoundError("未配置或未找到 ra-thread 可执行脚本。")
     cmd = [sys.executable, str(tbin)]
@@ -107,11 +110,12 @@ def switch_thread(
     target_harness: str,
     *,
     eager: bool = False,
+    harness_config_override: Path | None = None,
 ) -> dict[str, Any]:
     args = ["switch", thread_name, target_harness]
     if eager:
         args.append("--eager")
-    return run_ra_thread_json(config, args)
+    return run_ra_thread_json(config, args, harness_config_override=harness_config_override)
 
 
 def sync_thread(
@@ -119,11 +123,53 @@ def sync_thread(
     thread_name: str,
     *,
     from_harness: str | None = None,
+    harness_config_override: Path | None = None,
 ) -> dict[str, Any]:
     args = ["sync", thread_name]
     if from_harness:
         args.extend(["--from", from_harness])
-    return run_ra_thread_json(config, args)
+    return run_ra_thread_json(config, args, harness_config_override=harness_config_override)
+
+
+def append_thread_summary(
+    config: AppConfig,
+    project: str,
+    *,
+    title: str,
+    summary: str | None = None,
+    summary_file: str | Path | None = None,
+    origin_harness: str = "teamwork-archive",
+    eager: bool = False,
+    no_push: bool = False,
+    harness_config_override: str | Path | None = None,
+) -> dict[str, Any]:
+    """Append a War Room squash-merge summary turn into a main thread ledger."""
+    args: list[str] = ["append-summary", project, "--title", title, "--origin-harness", origin_harness]
+    if summary_file is not None and str(summary_file).strip():
+        args.extend(["--summary-file", str(summary_file)])
+    elif summary is not None and str(summary).strip():
+        args.extend(["--summary", str(summary)])
+    else:
+        raise ValueError("summary or summary_file is required")
+    if eager:
+        args.append("--eager")
+    if no_push:
+        args.append("--no-push")
+    return run_ra_thread_json(config, args, harness_config_override=harness_config_override)
+
+
+def rewind_thread(
+    config: FlowForgeConfig,
+    thread_name: str,
+    to_seq: int,
+    *,
+    eager: bool = False,
+    harness_config_override: Path | None = None,
+) -> dict[str, Any]:
+    args = ["rewind", thread_name, "--to-seq", str(int(to_seq))]
+    if eager:
+        args.append("--eager")
+    return run_ra_thread_json(config, args, harness_config_override=harness_config_override)
 
 
 def get_open_tui_command(
@@ -132,10 +178,32 @@ def get_open_tui_command(
     *,
     conversation_id: str,
     harness: str | None = None,
+    harness_config_override: Path | None = None,
 ) -> dict[str, Any]:
     if thread_entry and is_ra_enabled(config):
         target = harness or str(thread_entry.get("active_harness") or "agy")
-        res = run_ra_thread_json(config, ["open", thread_entry["name"], target, "--dry-run"], timeout=15.0)
+        if thread_entry.get("session_pending") and target == "agy":
+            cwd = thread_entry.get("cwd") or "."
+            _, tbin = resolve_ra_paths(config)
+            hcfg_flag = (
+                f"--config {harness_config_override} "
+                if harness_config_override is not None
+                else ""
+            )
+            open_cmd = f"{tbin} {hcfg_flag}open {thread_entry['name']} agy".strip() if tbin else ""
+            return {
+                "command": open_cmd or f"cd {cwd} && agy",
+                "open_command": open_cmd,
+                "native_tui_command": f"cd {cwd} && agy",
+                "harness": "agy",
+                "note": "当前 AGY 处于待激活状态，发一条消息即自动注入历史并激活；或直接运行此命令立即同步历史并打开 TUI。",
+            }
+        res = run_ra_thread_json(
+            config,
+            ["open", thread_entry["name"], target, "--dry-run"],
+            timeout=15.0,
+            harness_config_override=harness_config_override,
+        )
         return {
             "command": res.get("open_command") or res.get("native_tui_command") or "",
             "open_command": res.get("open_command") or "",
@@ -170,7 +238,12 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     return meta, "\n".join(lines[end_idx + 1 :]).lstrip("\n")
 
 
-def collect_r1_instructions_for_cwd(config: FlowForgeConfig, cwd: Path) -> str:
+def collect_r1_instructions_for_cwd(
+    config: FlowForgeConfig,
+    cwd: Path,
+    *,
+    allow_workspace_fallback: bool = True,
+) -> str:
     """Resolve enclosing .agents/rules/ from cwd upward and join trigger=always_on bodies."""
     cur = cwd.expanduser().resolve()
     if cur.is_file():
@@ -182,7 +255,7 @@ def collect_r1_instructions_for_cwd(config: FlowForgeConfig, cwd: Path) -> str:
             break
         if (candidate / ".git").exists():
             break
-    if rules_root is None:
+    if rules_root is None and allow_workspace_fallback:
         data = load_ra_config_data(config)
         if data and data.get("workspace_root"):
             base = Path(str((resolve_ra_paths(config)[0] or Path(".")).parent))

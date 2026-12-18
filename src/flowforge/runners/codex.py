@@ -261,7 +261,35 @@ def _make_codex_line_handler(
                             },
                         }
                     )
-            elif itype in ("command_execution", "mcp_tool_call", "web_search"):
+            elif itype == "error":
+                msg = str(item.get("message") or "")
+                if msg:
+                    if _is_codex_nonfatal_notice(msg):
+                        state["warnings"].append(msg)
+                    else:
+                        state["error"] = msg
+            elif (
+                itype
+                in (
+                    "command_execution",
+                    "mcp_tool_call",
+                    "web_search",
+                    "custom_tool_call",
+                    "dynamic_tool_call",
+                    "collab_tool_call",
+                    "collab_agent_tool_call",
+                    "function_call",
+                    "local_shell_call",
+                    "tool_call",
+                    "image_view",
+                )
+                or (
+                    isinstance(itype, str)
+                    and itype.strip()
+                    and itype not in ("agent_message", "reasoning", "todo_list", "file_change", "error")
+                    and etype in ("item.started", "item.completed")
+                )
+            ):
                 _flush_pending_as_commentary()
                 if (
                     itype == "mcp_tool_call"
@@ -291,23 +319,54 @@ def _make_codex_line_handler(
 
                 tkey = item_id or f"{itype}-{state['step_idx'] + 1 if etype == 'item.started' else state['step_idx']}"
                 sidx, t0, _ = _alloc_step(tkey)
-                tool_name = {
-                    "command_execution": "run_command",
-                    "mcp_tool_call": str(item.get("tool") or "mcp_tool"),
-                    "web_search": "web_search",
-                }.get(itype, str(itype))
-                params = {}
-                if itype == "command_execution" and item.get("command"):
+                if itype in ("command_execution", "local_shell_call"):
+                    tool_name = "run_command"
+                elif itype == "mcp_tool_call":
+                    tool_name = str(item.get("tool") or item.get("name") or "mcp_tool")
+                elif itype == "web_search":
+                    tool_name = "web_search"
+                elif itype in ("custom_tool_call", "dynamic_tool_call", "function_call", "tool_call"):
+                    tool_name = str(item.get("name") or item.get("tool") or itype)
+                elif itype in ("collab_tool_call", "collab_agent_tool_call"):
+                    tool_name = str(item.get("tool") or item.get("name") or "subagent")
+                else:
+                    tool_name = str(item.get("name") or item.get("tool") or itype)
+
+                params: dict[str, Any] = {}
+                if item.get("command"):
                     params["CommandLine"] = str(item["command"])
-                elif itype == "web_search" and item.get("query"):
+                if item.get("query"):
                     params["Query"] = str(item["query"])
-                elif itype == "mcp_tool_call" and isinstance(item.get("arguments"), dict):
-                    params.update(item["arguments"])
+                if item.get("path"):
+                    params["Path"] = str(item["path"])
+                raw_args = item.get("arguments")
+                if isinstance(raw_args, dict):
+                    params.update(raw_args)
+                elif isinstance(raw_args, str) and raw_args.strip():
+                    try:
+                        parsed_args = json.loads(raw_args)
+                        if isinstance(parsed_args, dict):
+                            params.update(parsed_args)
+                        else:
+                            params.setdefault("CommandLine", raw_args.strip()[:180])
+                    except Exception:
+                        params.setdefault("CommandLine", raw_args.strip()[:180])
+                raw_input = item.get("input")
+                if isinstance(raw_input, str) and raw_input.strip() and "CommandLine" not in params:
+                    non_empty = [ln.strip() for ln in raw_input.splitlines() if ln.strip()]
+                    preview_line = " | ".join(non_empty[:2])[:180]
+                    if preview_line:
+                        params["CommandLine"] = preview_line
 
                 is_done = etype == "item.completed"
+                raw_status = str(item.get("status") or "").strip().lower()
                 if not is_done:
                     state_str = "ACTIVE"
-                elif itype == "command_execution" and item.get("exit_code") not in (None, 0):
+                elif (
+                    (itype == "command_execution" and item.get("exit_code") not in (None, 0))
+                    or raw_status in ("failed", "error")
+                    or bool(item.get("error"))
+                ):
                     state_str = "ERROR"
                 else:
                     state_str = "DONE"
@@ -326,13 +385,6 @@ def _make_codex_line_handler(
                         },
                     }
                 )
-            elif itype == "error":
-                msg = str(item.get("message") or "")
-                if msg:
-                    if _is_codex_nonfatal_notice(msg):
-                        state["warnings"].append(msg)
-                    else:
-                        state["error"] = msg
         elif etype == "turn.failed":
             err_obj = ev.get("error")
             if isinstance(err_obj, dict):
@@ -385,8 +437,11 @@ def run_codex_turn(
     effort: str | None = None,
     images: list[str] | None = None,
     dangerously_skip_permissions: bool = False,
+    allow_r1_fallback: bool = True,
+    extra_developer_instructions: str | None = None,
     print_timeout: str | None = None,
     warn_after: str | None = None,
+    idle_timeout: str | float | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> AgyTurnResult:
@@ -417,9 +472,15 @@ def run_codex_turn(
     elif dangerously_skip_permissions or mode == "auto":
         cmd.append("--dangerously-bypass-approvals-and-sandbox")
 
-    r1_text = collect_r1_instructions_for_cwd(config, cwd)
-    if r1_text:
-        cmd.extend(["-c", f"developer_instructions={json.dumps(r1_text, ensure_ascii=False)}"])
+    r1_text = collect_r1_instructions_for_cwd(config, cwd, allow_workspace_fallback=allow_r1_fallback)
+    dev_parts = [
+        part.strip()
+        for part in (r1_text, extra_developer_instructions)
+        if isinstance(part, str) and part.strip()
+    ]
+    if dev_parts:
+        combined_dev = "\n\n".join(dev_parts)
+        cmd.extend(["-c", f"developer_instructions={json.dumps(combined_dev, ensure_ascii=False)}"])
 
     eff_model = (model or profile.get("default_model") or "").strip() if (model or profile.get("default_model")) else ""
     if eff_model:
@@ -463,4 +524,5 @@ def run_codex_turn(
         on_process=on_process,
         warn_after=warn_after,
         print_timeout=print_timeout,
+        idle_timeout=idle_timeout,
     )

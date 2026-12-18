@@ -13,14 +13,17 @@ from flowforge.config import load_config
 from flowforge.interfaces.logs import InterfaceError
 
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\r?\n(.*?)\r?\n</USER_REQUEST>", re.DOTALL)
+_UI_PROTOCOL_WRAPPER_RE = re.compile(
+    r"<(ffa-ui-protocol|synced-history-delta|ffa-skills-index|ffa-skill-activation|ffa-rules)(?:\s+[^>]*)?>.*?</\1>\s*",
+    re.DOTALL,
+)
 
 
 def extract_user_request_text(raw_content: str) -> str:
     """Extract the clean prompt from Antigravity's <USER_REQUEST> wrapper when present."""
     match = _USER_REQUEST_RE.search(raw_content)
-    if match is not None:
-        return match.group(1)
-    return raw_content
+    text = match.group(1) if match is not None else raw_content
+    return _UI_PROTOCOL_WRAPPER_RE.sub("", text)
 
 
 def transcript_path_for(conversation_id: str, *, agy_data_dir: Path | None = None) -> Path:

@@ -359,6 +359,65 @@ class TracesAndRunnersTests(unittest.TestCase):
         self.assertTrue(state["turn_failed"])
         self.assertEqual(state["error"], "rate limit exceeded")
 
+    def test_codex_line_handler_custom_tool_call_and_dynamic_tool_error(self) -> None:
+        events: list[dict] = []
+        state: dict = {"response_text": "", "error": None, "warnings": [], "turn_failed": False, "usage": None, "step_idx": 0}
+        on_line = _make_codex_line_handler(state, events.append)
+
+        for ln in (
+            json.dumps(
+                {
+                    "type": "item.started",
+                    "item": {
+                        "id": "ctc-1",
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "input": "const res = await tools.exec_command({cmd: 'ssh 955 ls'})\nconsole.log(res)",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "ctc-1",
+                        "type": "custom_tool_call",
+                        "name": "exec",
+                        "input": "const res = await tools.exec_command({cmd: 'ssh 955 ls'})\nconsole.log(res)",
+                        "status": "completed",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "id": "dt-1",
+                        "type": "dynamic_tool_call",
+                        "name": "lookup_metric",
+                        "arguments": json.dumps({"Query": "o-lora nav"}),
+                        "status": "failed",
+                    },
+                }
+            ),
+        ):
+            on_line(ln)
+
+        tool_updates = [
+            ev["step_update"]
+            for ev in events
+            if ev.get("event") == "step_update" and ev["step_update"].get("step_type") == "tool"
+        ]
+        self.assertEqual(len(tool_updates), 3)
+        self.assertEqual(tool_updates[0]["tool_name"], "exec")
+        self.assertEqual(tool_updates[0]["state"], "ACTIVE")
+        self.assertIn("ssh 955 ls", tool_updates[0]["tool_info"]["parameters"]["CommandLine"])
+        self.assertEqual(tool_updates[1]["tool_name"], "exec")
+        self.assertEqual(tool_updates[1]["state"], "DONE")
+        self.assertEqual(tool_updates[2]["tool_name"], "lookup_metric")
+        self.assertEqual(tool_updates[2]["state"], "ERROR")
+        self.assertEqual(tool_updates[2]["tool_info"]["parameters"]["Query"], "o-lora nav")
+
     def test_kimi_line_handler_think_and_tools(self) -> None:
         events: list[dict] = []
         state = {"response_text": "", "error": None, "usage": None, "step_idx": 0}

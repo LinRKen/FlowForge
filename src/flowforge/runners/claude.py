@@ -210,8 +210,10 @@ def run_claude_turn(
     mode: str | None = None,
     model: str | None = None,
     dangerously_skip_permissions: bool = False,
+    append_system_prompt: str | None = None,
     print_timeout: str | None = None,
     warn_after: str | None = None,
+    idle_timeout: str | float | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> AgyTurnResult:
@@ -240,6 +242,8 @@ def run_claude_turn(
     eff_model = (model or profile.get("default_model") or "").strip() if (model or profile.get("default_model")) else ""
     if eff_model:
         cmd.extend(["--model", eff_model])
+    if isinstance(append_system_prompt, str) and append_system_prompt.strip():
+        cmd.extend(["--append-system-prompt", append_system_prompt.strip()])
     cmd.append(prompt)
 
     state: dict[str, Any] = {"response_text": "", "error": None, "usage": None, "step_idx": 0}
@@ -262,4 +266,5 @@ def run_claude_turn(
         on_process=on_process,
         warn_after=warn_after,
         print_timeout=print_timeout,
+        idle_timeout=idle_timeout,
     )

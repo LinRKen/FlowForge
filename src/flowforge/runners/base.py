@@ -17,6 +17,14 @@ from flowforge.agy.runner import AgyTurnResult
 from flowforge.config import FlowForgeConfig, parse_duration_seconds
 from flowforge.ra_bridge import load_ra_config_data
 
+_TURN_ENV_LOCAL = threading.local()
+
+
+def get_current_turn_env() -> dict[str, str]:
+    """Return FFa context env vars bound to the currently executing harness turn."""
+    val = getattr(_TURN_ENV_LOCAL, "env", None)
+    return dict(val) if isinstance(val, dict) else {}
+
 
 def resolve_binary(binary: str) -> str | None:
     if os.path.sep in binary or "/" in binary:
@@ -81,6 +89,7 @@ def run_streaming_cli(
     on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
     warn_after: str | None = None,
     print_timeout: str | None = None,
+    idle_timeout: str | float | None = None,
 ) -> AgyTurnResult:
     inv_id = f"{harness}-{uuid.uuid4().hex[:10]}"
     started_dt = datetime.now(config.timezone)
@@ -89,6 +98,9 @@ def run_streaming_cli(
 
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local' / 'bin'}:/usr/local/bin:/usr/bin:/bin:{env.get('PATH', '')}"
+    turn_env = get_current_turn_env()
+    if turn_env:
+        env.update(turn_env)
     if env_overrides:
         env.update(env_overrides)
 
@@ -121,8 +133,16 @@ def run_streaming_cli(
 
     warn_secs = parse_duration_seconds(warn_after)
     timeout_secs = parse_duration_seconds(print_timeout)
+    if isinstance(idle_timeout, (int, float)):
+        idle_secs: float | None = float(idle_timeout) if idle_timeout > 0 else None
+    else:
+        parsed_idle = parse_duration_seconds(idle_timeout)
+        idle_secs = parsed_idle if (parsed_idle and parsed_idle > 0) else None
     stop_timers = threading.Event()
     timed_out = threading.Event()
+    idle_timed_out = threading.Event()
+    activity_lock = threading.Lock()
+    last_activity = [time.monotonic()]
     warn_lock = threading.Lock()
     warn_timer: threading.Timer | None = None
 
@@ -163,6 +183,50 @@ def run_streaming_cli(
         except OSError:
             pass
 
+    def _idle_watchdog() -> None:
+        if not idle_secs:
+            return
+        poll_interval = min(5.0, max(0.05, idle_secs / 4.0))
+        while not stop_timers.wait(timeout=poll_interval):
+            if proc.poll() is not None:
+                return
+            with activity_lock:
+                idle_elapsed = time.monotonic() - last_activity[0]
+            if idle_elapsed >= idle_secs:
+                idle_timed_out.set()
+                if on_event is not None:
+                    on_event(
+                        {
+                            "event": "idle_timeout",
+                            "conversation_id": conversation_id,
+                            "harness": harness,
+                            "idle_seconds": round(idle_elapsed, 1),
+                            "message": (
+                                f"{harness} 连续 {int(round(idle_secs))}s 无新输出"
+                                "（疑似上游接口或大图请求卡死），已自动熔断中止。"
+                            ),
+                        }
+                    )
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                return
+
     if warn_secs:
         initial_warn = threading.Timer(warn_secs, _warn_cb)
         initial_warn.daemon = True
@@ -172,10 +236,17 @@ def run_streaming_cli(
     if to_timer:
         to_timer.daemon = True
         to_timer.start()
+    idle_thread: threading.Thread | None = None
+    if idle_secs:
+        idle_thread = threading.Thread(target=_idle_watchdog, daemon=True)
+        idle_thread.start()
 
     try:
         if proc.stdout is not None:
             for raw_line in iter(proc.stdout.readline, ""):
+                if raw_line.strip():
+                    with activity_lock:
+                        last_activity[0] = time.monotonic()
                 line_handler(raw_line)
         rc = proc.wait()
     finally:
@@ -185,6 +256,8 @@ def run_streaming_cli(
                 warn_timer.cancel()
         if to_timer:
             to_timer.cancel()
+        if idle_thread is not None:
+            idle_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
         if proc.stdout is not None:
             proc.stdout.close()
@@ -201,7 +274,14 @@ def run_streaming_cli(
     error_text = st.get("error")
     usage = st.get("usage")
 
-    if timed_out.is_set():
+    if idle_timed_out.is_set():
+        outcome = "failed"
+        idle_label = int(round(idle_secs)) if idle_secs else 0
+        error_text = (
+            f"{harness} 连续 {idle_label}s 无新输出（疑似上游接口或大图请求卡死），"
+            "已自动熔断中止；可直接重试或切换模型。"
+        )
+    elif timed_out.is_set():
         outcome = "failed"
         error_text = error_text or f"{harness} 执行超时（{print_timeout}）。"
     elif rc in (-signal.SIGINT, -signal.SIGTERM, 130, 143):
@@ -253,100 +333,330 @@ def run_harness_turn(
     effort: str | None = None,
     images: list[str] | None = None,
     dangerously_skip_permissions: bool = False,
+    enable_ui_questions: bool = False,
+    enable_skills: bool = False,
     print_timeout: str | None = None,
     warn_after: str | None = None,
+    idle_timeout: str | float | None = None,
+    skip_ui_protocol_header: bool = False,
+    turn_meta: dict[str, Any] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> AgyTurnResult:
     prof = get_profile_cfg(config, harness)
     driver = str(prof.get("driver") or harness).strip().lower()
+    is_chat = isinstance(thread_entry, dict) and (
+        thread_entry.get("registry") == "chat" or thread_entry.get("thread_type") == "chat"
+    )
+    prefix_blocks: list[str] = []
+    disable_agy_slash = False
+    skills_index_text = ""
+    rules_text = ""
 
-    if driver == "agy":
-        from .agy_runner import run_agy_turn
-
-        return run_agy_turn(
-            prompt,
-            conversation_id=conversation_id,
-            cwd=cwd,
-            config=config,
-            thread_entry=thread_entry,
-            mode=mode,
-            model=model,
-            effort=effort,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            print_timeout=print_timeout,
-            warn_after=warn_after,
-            on_event=on_event,
-            on_process=on_process,
+    if enable_skills:
+        from flowforge.rules import discover_rules, format_rules_text, wrap_rules_block
+        from flowforge.skills import (
+            build_skill_activation_block,
+            build_skills_index_text,
+            discover_skills,
+            get_disabled_skills,
+            is_isolated_chat_workspace,
+            match_explicit_skills,
+            session_key_for_thread,
+            wrap_skills_index_block,
         )
-    if driver == "codex":
-        from .codex import run_codex_turn
 
-        return run_codex_turn(
-            prompt,
-            conversation_id=conversation_id,
+        isolated_ws = is_isolated_chat_workspace(config, cwd, thread_entry)
+        skey = session_key_for_thread(conversation_id, thread_entry)
+        disabled = get_disabled_skills(config, skey)
+        all_skills = discover_skills(
+            cwd,
+            global_skills_dir=config.skills_dir,
+            isolated_cwd=isolated_ws,
+        )
+        enabled_skills = [s for s in all_skills if s.name.lower() not in disabled]
+        explicit_skills = match_explicit_skills(prompt, enabled_skills)
+        if not explicit_skills and isinstance(turn_meta, dict):
+            raw_msg = str(turn_meta.get("message") or "").strip()
+            if raw_msg:
+                explicit_skills = match_explicit_skills(raw_msg, enabled_skills)
+        exclude_names = {s.name.lower() for s in explicit_skills}
+        skills_index_text = build_skills_index_text(enabled_skills, exclude_names=exclude_names)
+
+        include_ws_rules = driver not in ("agy", "codex")
+        active_rules = discover_rules(
+            cwd,
+            global_rules_dir=config.rules_dir,
+            isolated_cwd=isolated_ws,
+            include_workspace=include_ws_rules,
+            include_global=True,
+        )
+        rules_text = format_rules_text(active_rules)
+
+        if enable_ui_questions and not skip_ui_protocol_header:
+            from .ui_protocol import build_ffa_ui_header
+
+            ui_header, ui_dis_slash = build_ffa_ui_header(
+                prompt,
+                harness=driver,
+                skip_grill_me_builtin=True,
+            )
+            prefix_blocks.append(ui_header)
+            disable_agy_slash = disable_agy_slash or ui_dis_slash
+
+        if driver not in ("codex", "claude", "claude_code"):
+            if rules_text:
+                wrapped_rules = wrap_rules_block(rules_text)
+                if wrapped_rules:
+                    prefix_blocks.append(wrapped_rules)
+            if skills_index_text:
+                wrapped_idx = wrap_skills_index_block(skills_index_text)
+                if wrapped_idx:
+                    prefix_blocks.append(wrapped_idx)
+
+        for explicit_skill in explicit_skills:
+            prefix_blocks.append(build_skill_activation_block(explicit_skill))
+            disable_agy_slash = True
+    elif enable_ui_questions and not skip_ui_protocol_header:
+        from .ui_protocol import build_ffa_ui_header
+
+        ui_header, ui_dis_slash = build_ffa_ui_header(prompt, harness=driver)
+        prefix_blocks.append(ui_header)
+        disable_agy_slash = ui_dis_slash
+
+    effective_prompt = "\n\n".join([*prefix_blocks, prompt]) if prefix_blocks else prompt
+    combined_sys_extras = "\n\n".join(part for part in (rules_text, skills_index_text) if part) or None
+
+    from flowforge.plugins import UNSET, TurnHookContext, get_active_plugin_manager
+
+    plugin_mgr = get_active_plugin_manager(config)
+    meta_dict = dict(turn_meta or {})
+    scope = str(meta_dict.get("scope") or ("chat" if is_chat else "ra"))
+
+    turn_env: dict[str, str] = {
+        "FFA_BASE_URL": os.environ.get("FFA_BASE_URL") or "http://127.0.0.1:8765",
+    }
+    if scope == "room":
+        if meta_dict.get("room_id"):
+            turn_env["FFA_ROOM_ID"] = str(meta_dict["room_id"])
+        if meta_dict.get("member"):
+            turn_env["FFA_MEMBER"] = str(meta_dict["member"])
+        if meta_dict.get("role"):
+            turn_env["FFA_ROLE"] = str(meta_dict["role"])
+        if meta_dict.get("task_id"):
+            turn_env["FFA_TASK_ID"] = str(meta_dict["task_id"])
+    else:
+        cid_val = (
+            str(meta_dict.get("chat_id") or "").strip()
+            or (str(thread_entry.get("name") or "").strip() if isinstance(thread_entry, dict) else "")
+            or str(conversation_id or "").strip()
+        )
+        if cid_val:
+            turn_env["FFA_CHAT_ID"] = cid_val
+
+    def _dispatch_driver(
+        call_prompt: str,
+        call_conv_id: str | None,
+        *,
+        force_ledger_replay: bool = False,
+    ) -> AgyTurnResult:
+        prev_env = getattr(_TURN_ENV_LOCAL, "env", None)
+        _TURN_ENV_LOCAL.env = turn_env
+        try:
+            return _dispatch_driver_inner(
+                call_prompt,
+                call_conv_id,
+                force_ledger_replay=force_ledger_replay,
+            )
+        finally:
+            _TURN_ENV_LOCAL.env = prev_env
+
+    def _dispatch_driver_inner(
+        call_prompt: str,
+        call_conv_id: str | None,
+        *,
+        force_ledger_replay: bool = False,
+    ) -> AgyTurnResult:
+        if driver == "agy":
+            from .agy_runner import run_agy_turn
+
+            return run_agy_turn(
+                call_prompt,
+                conversation_id=call_conv_id,
+                cwd=cwd,
+                config=config,
+                thread_entry=thread_entry,
+                mode=mode,
+                model=model,
+                effort=effort,
+                dangerously_skip_permissions=dangerously_skip_permissions,
+                disable_slash_commands=disable_agy_slash,
+                print_timeout=print_timeout,
+                warn_after=warn_after,
+                idle_timeout=idle_timeout,
+                force_ledger_replay=force_ledger_replay,
+                on_event=on_event,
+                on_process=on_process,
+            )
+        if driver == "codex":
+            from .codex import run_codex_turn
+
+            return run_codex_turn(
+                call_prompt,
+                conversation_id=call_conv_id or conversation_id,
+                cwd=cwd,
+                config=config,
+                profile=prof,
+                mode=mode,
+                model=model,
+                effort=effort,
+                images=images,
+                dangerously_skip_permissions=dangerously_skip_permissions,
+                allow_r1_fallback=not is_chat,
+                extra_developer_instructions=combined_sys_extras,
+                print_timeout=print_timeout,
+                warn_after=warn_after,
+                idle_timeout=idle_timeout,
+                on_event=on_event,
+                on_process=on_process,
+            )
+        if driver in ("claude", "claude_code"):
+            from .claude import run_claude_turn
+
+            return run_claude_turn(
+                call_prompt,
+                conversation_id=call_conv_id or conversation_id,
+                cwd=cwd,
+                config=config,
+                profile=prof,
+                mode=mode,
+                model=model,
+                dangerously_skip_permissions=dangerously_skip_permissions,
+                append_system_prompt=combined_sys_extras,
+                print_timeout=print_timeout,
+                warn_after=warn_after,
+                idle_timeout=idle_timeout,
+                on_event=on_event,
+                on_process=on_process,
+            )
+        if driver == "kimi":
+            from .kimi import run_kimi_turn
+
+            return run_kimi_turn(
+                call_prompt,
+                conversation_id=call_conv_id or conversation_id,
+                cwd=cwd,
+                config=config,
+                profile=prof,
+                mode=mode,
+                model=model,
+                dangerously_skip_permissions=dangerously_skip_permissions,
+                print_timeout=print_timeout,
+                warn_after=warn_after,
+                idle_timeout=idle_timeout,
+                on_event=on_event,
+                on_process=on_process,
+            )
+        if driver in ("deepseek_dsh", "dsh"):
+            from .deepseek_dsh import run_dsh_turn
+
+            return run_dsh_turn(
+                call_prompt,
+                conversation_id=call_conv_id or conversation_id,
+                cwd=cwd,
+                config=config,
+                profile=prof,
+                mode=mode,
+                model=model,
+                dangerously_skip_permissions=dangerously_skip_permissions,
+                print_timeout=print_timeout,
+                warn_after=warn_after,
+                idle_timeout=idle_timeout,
+                on_event=on_event,
+                on_process=on_process,
+            )
+        raise ValueError(f"Unsupported harness driver {driver!r} for harness {harness!r}")
+
+    if plugin_mgr is None:
+        return _dispatch_driver(effective_prompt, conversation_id)
+
+    call_conv_id: str | None = conversation_id
+    call_prompt = effective_prompt
+    force_replay = False
+
+    for attempt in (1, 2):
+        hook_ctx = TurnHookContext(
+            scope=scope,
+            harness=harness,
+            driver=driver,
+            conversation_id=call_conv_id,
             cwd=cwd,
-            config=config,
-            profile=prof,
-            mode=mode,
+            prompt=prompt,
+            effective_prompt=call_prompt,
             model=model,
             effort=effort,
+            mode=mode,
             images=images,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            print_timeout=print_timeout,
-            warn_after=warn_after,
-            on_event=on_event,
-            on_process=on_process,
+            thread_entry=thread_entry,
+            attempt=attempt,
+            force_ledger_replay=force_replay,
+            metadata=meta_dict,
         )
-    if driver in ("claude", "claude_code"):
-        from .claude import run_claude_turn
+        before_act = plugin_mgr.run_before_turn(hook_ctx)
+        if before_act is not None:
+            if before_act.note and on_event is not None:
+                try:
+                    on_event({"type": "plugin_notice", "message": before_act.note})
+                except Exception:
+                    pass
+            if not before_act.allow or before_act.suspend_reason or before_act.block_reason:
+                reason = before_act.suspend_reason or before_act.block_reason or "被插件暂停执行"
+                now_iso = datetime.now(config.timezone).isoformat(timespec="seconds")
+                return AgyTurnResult(
+                    invocation_id=f"plugin-blocked-{uuid.uuid4().hex[:8]}",
+                    conversation_id=call_conv_id,
+                    cwd=str(cwd),
+                    command=(),
+                    returncode=None,
+                    result_status="SUSPENDED" if before_act.suspend_reason else "BLOCKED",
+                    finished_reason="plugin_suspended" if before_act.suspend_reason else "plugin_blocked",
+                    response_text="",
+                    error=reason,
+                    observed_step_indices=(),
+                    user_step_indices=(),
+                    tool_errors=(),
+                    permission_denied_detected=False,
+                    permission_denials=(),
+                    outcome="interrupted" if before_act.suspend_reason else "failed",
+                    log_path=None,
+                    stderr_text="",
+                    usage=None,
+                    duration_seconds=0.0,
+                    started_at=now_iso,
+                    completed_at=now_iso,
+                )
+            if before_act.override_conversation_id is not UNSET:
+                call_conv_id = before_act.override_conversation_id
+            if before_act.override_prompt is not None:
+                call_prompt = before_act.override_prompt
+            if before_act.force_ledger_replay:
+                force_replay = True
 
-        return run_claude_turn(
-            prompt,
-            conversation_id=conversation_id,
-            cwd=cwd,
-            config=config,
-            profile=prof,
-            mode=mode,
-            model=model,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            print_timeout=print_timeout,
-            warn_after=warn_after,
-            on_event=on_event,
-            on_process=on_process,
-        )
-    if driver == "kimi":
-        from .kimi import run_kimi_turn
-
-        return run_kimi_turn(
-            prompt,
-            conversation_id=conversation_id,
-            cwd=cwd,
-            config=config,
-            profile=prof,
-            mode=mode,
-            model=model,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            print_timeout=print_timeout,
-            warn_after=warn_after,
-            on_event=on_event,
-            on_process=on_process,
-        )
-    if driver in ("deepseek_dsh", "dsh"):
-        from .deepseek_dsh import run_dsh_turn
-
-        return run_dsh_turn(
-            prompt,
-            conversation_id=conversation_id,
-            cwd=cwd,
-            config=config,
-            profile=prof,
-            mode=mode,
-            model=model,
-            dangerously_skip_permissions=dangerously_skip_permissions,
-            print_timeout=print_timeout,
-            warn_after=warn_after,
-            on_event=on_event,
-            on_process=on_process,
-        )
-    raise ValueError(f"Unsupported harness driver {driver!r} for harness {harness!r}")
+        res = _dispatch_driver(call_prompt, call_conv_id, force_ledger_replay=force_replay)
+        after_act = plugin_mgr.run_on_turn_result(hook_ctx, res)
+        if after_act is not None:
+            if after_act.note and on_event is not None:
+                try:
+                    on_event({"type": "plugin_notice", "message": after_act.note})
+                except Exception:
+                    pass
+            if after_act.retry and attempt == 1:
+                if after_act.override_conversation_id is not UNSET:
+                    call_conv_id = after_act.override_conversation_id
+                if after_act.override_prompt is not None:
+                    call_prompt = after_act.override_prompt
+                if after_act.force_ledger_replay:
+                    force_replay = True
+                continue
+        return res
+    return _dispatch_driver(call_prompt, call_conv_id, force_ledger_replay=force_replay)

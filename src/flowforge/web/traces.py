@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -545,3 +547,146 @@ def attach_traces_to_turns(
         out_turns[t_idx]["trace"] = _public_trace_view(records[rec_idx])
 
     return out_turns
+
+
+def _atomic_rewrite_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def _ledger_turn_hashes(t: dict[str, Any]) -> tuple[str | None, str | None]:
+    u = str(t.get("user_text") or "").strip()
+    a = str(t.get("assistant_text") or "").strip()
+    ph = hashlib.sha256(u.encode("utf-8")).hexdigest()[:16] if u else None
+    rh = hashlib.sha256(a.encode("utf-8")).hexdigest()[:16] if a else None
+    return ph, rh
+
+
+def filter_traces_for_turns(
+    traces_dir: Path,
+    *,
+    thread_name: str,
+    target_turns: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return persisted trace records matching any turn in `target_turns`."""
+    path = _trace_file_path(traces_dir, thread_name)
+    if not path.is_file() or not target_turns:
+        return []
+    with _TRACE_IO_LOCK:
+        records = []
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                records.append(rec)
+
+    tids = {str(t.get("turn_id")) for t in target_turns if t.get("turn_id")}
+    pair_hashes = {_ledger_turn_hashes(t) for t in target_turns}
+    prompt_hashes = {ph for ph, _ in pair_hashes if ph}
+    matched: list[dict[str, Any]] = []
+    for rec in records:
+        rid = str(rec.get("trace_id") or "")
+        ph = rec.get("prompt_hash")
+        rh = rec.get("response_hash")
+        if rid and rid in tids:
+            matched.append(rec)
+        elif (ph, rh) in pair_hashes:
+            matched.append(rec)
+        elif ph and ph in prompt_hashes:
+            matched.append(rec)
+    return matched
+
+
+def prune_traces_for_dropped_turns(
+    traces_dir: Path,
+    *,
+    thread_name: str,
+    dropped_turns: list[dict[str, Any]],
+    kept_turns: list[dict[str, Any]],
+) -> int:
+    """Remove trace records corresponding to dropped turns after chat rewind."""
+    path = _trace_file_path(traces_dir, thread_name)
+    if not path.is_file() or not dropped_turns:
+        return 0
+
+    dropped_ids = {str(t.get("turn_id")) for t in dropped_turns if t.get("turn_id")}
+    kept_ids = {str(t.get("turn_id")) for t in kept_turns if t.get("turn_id")}
+    dropped_pairs = {_ledger_turn_hashes(t) for t in dropped_turns}
+    kept_pairs = {_ledger_turn_hashes(t) for t in kept_turns}
+    dropped_prompts = {ph for ph, _ in dropped_pairs if ph}
+
+    dropped_ts_vals = [ts for ts in (_parse_iso_ts(t.get("ts")) for t in dropped_turns) if ts is not None]
+    earliest_dropped_ts = min(dropped_ts_vals) if dropped_ts_vals else None
+
+    with _TRACE_IO_LOCK:
+        if not path.is_file():
+            return 0
+        kept_recs: list[dict[str, Any]] = []
+        removed = 0
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rid = str(rec.get("trace_id") or "")
+            ph = rec.get("prompt_hash")
+            rh = rec.get("response_hash")
+            is_drop = False
+            if rid and rid in dropped_ids and rid not in kept_ids:
+                is_drop = True
+            elif (ph, rh) in dropped_pairs and (ph, rh) not in kept_pairs:
+                is_drop = True
+            elif ph and ph in dropped_prompts and (ph, rh) not in kept_pairs:
+                r_ts = _parse_iso_ts(rec.get("completed_at")) or _parse_iso_ts(rec.get("started_at"))
+                if earliest_dropped_ts is not None and r_ts is not None and r_ts >= earliest_dropped_ts - 5.0:
+                    is_drop = True
+            if is_drop:
+                removed += 1
+            else:
+                kept_recs.append(rec)
+        if removed:
+            _atomic_rewrite_jsonl(path, kept_recs)
+        return removed
+
+
+def copy_traces_for_fork(
+    traces_dir: Path,
+    *,
+    src_thread_name: str,
+    dst_thread_name: str,
+    kept_turns: list[dict[str, Any]],
+) -> int:
+    """Copy trace records belonging to `kept_turns` into a forked chat trace file."""
+    matched = filter_traces_for_turns(traces_dir, thread_name=src_thread_name, target_turns=kept_turns)
+    if not matched:
+        return 0
+    copied: list[dict[str, Any]] = []
+    for rec in matched:
+        clone = dict(rec)
+        clone["thread_name"] = dst_thread_name
+        copied.append(clone)
+    dst_path = _trace_file_path(traces_dir, dst_thread_name)
+    with _TRACE_IO_LOCK:
+        _atomic_rewrite_jsonl(dst_path, copied)
+    return len(copied)

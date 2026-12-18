@@ -135,6 +135,7 @@ def run_kimi_turn(
     dangerously_skip_permissions: bool = False,
     print_timeout: str | None = None,
     warn_after: str | None = None,
+    idle_timeout: str | float | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
 ) -> AgyTurnResult:
@@ -183,4 +184,5 @@ def run_kimi_turn(
         on_process=on_process,
         warn_after=warn_after,
         print_timeout=print_timeout,
+        idle_timeout=idle_timeout,
     )

@@ -135,6 +135,7 @@ def run_prompt(
     model: str | None = None,
     effort: str | None = None,
     dangerously_skip_permissions: bool = False,
+    disable_slash_commands: bool = False,
     print_timeout: str | None = None,
     warn_after: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -174,6 +175,8 @@ def run_prompt(
         command_list.extend(["--print-timeout", print_timeout])
     if dangerously_skip_permissions:
         command_list.append("--dangerously-skip-permissions")
+    if disable_slash_commands:
+        command_list.append("--disable-slash-commands")
     command = tuple(command_list)
 
     invocation_id = uuid4().hex
@@ -200,9 +203,18 @@ def run_prompt(
     warn_seconds = parse_duration_seconds(warn_after) if warn_after is not None else None
     started_mono = time.monotonic()
 
+    proc_env = os.environ.copy()
+    try:
+        from flowforge.runners.base import get_current_turn_env
+
+        proc_env.update(get_current_turn_env())
+    except Exception:
+        pass
+
     proc = subprocess.Popen(
         command,
         cwd=str(cwd_path),
+        env=proc_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
