@@ -13,7 +13,7 @@ VALID_STATUSES = ("active", "paused", "completed", "exhausted", "expired", "canc
 ACTIVE_LIKE_STATUSES = ("active", "paused")
 TERMINAL_STATUSES = ("completed", "exhausted", "expired", "cancelled", "error")
 VALID_ACTIONS = ("wake_agent", "banner_only", "silent")
-VALID_TARGET_TYPES = ("room", "chat")
+VALID_TARGET_TYPES = ("room", "chat", "build")
 
 DEFAULT_INITIAL_INTERVAL_SEC = 30
 DEFAULT_WARMUP_SEC = 120
@@ -168,6 +168,8 @@ def target_key_for_monitor(mon: dict[str, Any]) -> str:
     ttype = str(target.get("type") or "")
     if ttype == "room":
         return f"room:{target.get('room_id') or ''}:{target.get('member') or ''}"
+    if ttype == "build":
+        return f"build:{target.get('build_target') or target.get('chat_id') or ''}"
     return f"chat:{target.get('chat_id') or ''}"
 
 
@@ -176,6 +178,8 @@ def target_scope_key(mon: dict[str, Any]) -> str:
     ttype = str(target.get("type") or "")
     if ttype == "room":
         return f"room:{target.get('room_id') or ''}"
+    if ttype == "build":
+        return f"build:{target.get('build_target') or target.get('chat_id') or ''}"
     return f"chat:{target.get('chat_id') or ''}"
 
 
@@ -397,6 +401,20 @@ def normalize_monitor_create(
             "room_id": room_id,
             "chat_id": None,
             "member": member,
+            "task_id": str(raw_target.get("task_id") or payload.get("task_id") or "").strip() or None,
+            "created_by": eff_actor.member or eff_actor.source,
+            "created_role": eff_actor.role or ("user" if eff_actor.source == "user" else "agent"),
+        }
+    elif ttype == "build":
+        build_target = str(raw_target.get("build_target") or payload.get("build_target") or chat_id or "").strip()
+        if not build_target:
+            raise MonitorValidationError("build 类型监控必须提供 target.build_target（如 group/project/thread）")
+        target = {
+            "type": "build",
+            "room_id": None,
+            "chat_id": chat_id or build_target,
+            "build_target": build_target,
+            "member": str(raw_target.get("member") or "").strip() or None,
             "task_id": str(raw_target.get("task_id") or payload.get("task_id") or "").strip() or None,
             "created_by": eff_actor.member or eff_actor.source,
             "created_role": eff_actor.role or ("user" if eff_actor.source == "user" else "agent"),

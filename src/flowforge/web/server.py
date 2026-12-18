@@ -1796,4 +1796,13 @@ def create_app(
     app.router.add_delete("/api/rooms/{room_id}", handle_room_delete)
     app.router.add_get("/api/rooms/{room_id}/stream", handle_room_stream)
 
+    from flowforge.web.build_routes import register_build_routes
+
+    register_build_routes(
+        app,
+        cfg,
+        read_json_body=_read_json_body,
+        get_active_monitors=lambda: monitor_engine.list_monitors(),
+    )
+
     return app
