@@ -1107,6 +1107,46 @@ def create_app(
                 }
             )
 
+    async def handle_conversation_context_minimap(request: web.Request) -> web.Response:
+        from flowforge.ledger.context_budget import build_context_minimap, resolve_soft_limit_tokens
+
+        conv_id = validate_conversation_id(request.match_info["conv_id"])
+        entry = resolve_any_thread_entry(cfg, conv_id)
+        harness = str(
+            request.query.get("harness")
+            or (entry.get("active_harness") if isinstance(entry, dict) else None)
+            or "agy"
+        ).strip().lower()
+        model = str(request.query.get("model") or "").strip() or None
+        soft_limit = resolve_soft_limit_tokens(run_manager.state_db, harness=harness, model=model)
+
+        items: list[dict[str, Any]] = []
+        ledger_path: Path | None = None
+        if entry:
+            ledger_raw = entry.get("ledger_file")
+            if isinstance(ledger_raw, str) and ledger_raw and Path(ledger_raw).is_file():
+                ledger_path = Path(ledger_raw)
+                items = load_canonical_turns_as_ffa(ledger_path, conv_id)
+        if not items:
+            try:
+                turns = load_conversation_turns(
+                    conv_id,
+                    agy_data_dir=cfg.agy_data_dir,
+                    log_dir=cfg.protocol_log_dir,
+                )
+                items = [t.as_dict() for t in turns]
+            except InterfaceError:
+                items = []
+
+        data = build_context_minimap(
+            items,
+            soft_limit_tokens=soft_limit,
+            harness=harness,
+            model=model,
+            ledger_path=ledger_path,
+        )
+        return web.json_response({"conversation_id": conv_id, **data})
+
     async def handle_conversation_tui_cmd(request: web.Request) -> web.Response:
         conv_id = validate_conversation_id(request.match_info["conv_id"])
         entry = resolve_any_thread_entry(cfg, conv_id)
@@ -1722,6 +1762,7 @@ def create_app(
             monitor_engine.unsubscribe(q)
         return resp
 
+    app.router.add_get("/api/conversations/{conv_id}/context-minimap", handle_conversation_context_minimap)
     app.router.add_get("/api/monitors", handle_monitors_list)
     app.router.add_post("/api/monitors", handle_monitors_create)
     app.router.add_get("/api/monitors/config", handle_monitors_config_get)

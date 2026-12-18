@@ -13,6 +13,7 @@ import {
   modelBrandIconHtml,
   resolveModelSelection,
 } from "./api.js";
+import { renderContextMinimap } from "./wb_minimap.js";
 import {
   bindRoomHeaderEvents,
   openArchiveRoomModal,
@@ -1254,6 +1255,7 @@ export function createChatWorkbench(container, ctx) {
     selectedThreadName: null,
     selectedConvId: null,
     turns: [],
+    contextMinimap: null,
     localNotices: [],
     lastEventSeq: 0,
     messageQueue: [],
@@ -2107,6 +2109,38 @@ export function createChatWorkbench(container, ctx) {
     }
   }
 
+  async function loadContextMinimap(convId) {
+    const rail = container.querySelector("#wb-context-minimap");
+    if (!convId || state.draftChatMode || state.selectedRoomId) {
+      state.contextMinimap = null;
+      renderContextMinimap(rail, null);
+      return;
+    }
+    try {
+      const h = encodeURIComponent(activeHarness());
+      const m = encodeURIComponent(state.model || "");
+      const data = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/context-minimap?harness=${h}&model=${m}`);
+      if (state.selectedConvId !== convId) return;
+      state.contextMinimap = data;
+      renderContextMinimap(rail, data, {
+        onJumpTurn: (turnIdx) => {
+          const target = container.querySelector(`#chat-turns-container [data-turn-anchor="${turnIdx}"]`);
+          if (target) {
+            target.scrollIntoView({ behavior: "smooth", block: "start" });
+          } else if (state.chatVisibleLimit > 0 && state.turns.length > state.chatVisibleLimit) {
+            state.chatVisibleLimit = 0;
+            renderTimeline(false);
+            const t2 = container.querySelector(`#chat-turns-container [data-turn-anchor="${turnIdx}"]`);
+            if (t2) t2.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        },
+        onOpenBudgetSettings: () => ctx.openSettingsModal?.({ tab: "context" }),
+      });
+    } catch {
+      // ignore minimap errors
+    }
+  }
+
   async function loadQueue(convId) {
     if (!convId || state.draftChatMode || state.selectedRoomId) {
       state.messageQueue = [];
@@ -2866,6 +2900,7 @@ export function createChatWorkbench(container, ctx) {
                 bindStream(nextConvId);
               }
               loadQueue(nextConvId).catch(() => {});
+              loadContextMinimap(nextConvId).catch(() => {});
             }).catch(() => {});
           }
           return;
@@ -2951,6 +2986,7 @@ export function createChatWorkbench(container, ctx) {
     loadModels(matched.active_harness || "agy").catch(() => {});
     await loadTurnsAndSlash(convId);
     loadQueue(convId).catch(() => {});
+    loadContextMinimap(convId).catch(() => {});
     bindStream(convId);
   }
 
@@ -3678,11 +3714,14 @@ export function createChatWorkbench(container, ctx) {
         <section class="chat-main">
           <div id="chat-header" class="panel-header chat-header"></div>
           <div id="wb-pre-rewind-bar" class="pre-rewind-bar hidden"></div>
-          <div id="chat-timeline" class="chat-timeline">
-            <div class="ag-chat-stream">
-              <div id="chat-turns-container"></div>
-              <div id="chat-notices-container" class="stack" style="gap:8px; margin-top:10px;"></div>
-              <div id="live-turn-box"></div>
+          <div class="chat-body-with-minimap">
+            <aside id="wb-context-minimap" class="ctx-minimap-rail hidden" aria-label="上下文小地图"></aside>
+            <div id="chat-timeline" class="chat-timeline">
+              <div class="ag-chat-stream">
+                <div id="chat-turns-container"></div>
+                <div id="chat-notices-container" class="stack" style="gap:8px; margin-top:10px;"></div>
+                <div id="live-turn-box"></div>
+              </div>
             </div>
           </div>
           <div class="ag-composer-wrap">
@@ -5656,7 +5695,7 @@ export function createChatWorkbench(container, ctx) {
               }
 
               return `
-                <div class="ag-turn-stage ${sIdx > 0 ? "is-continuation" : ""}">
+                <div class="ag-turn-stage ${sIdx > 0 ? "is-continuation" : ""}" data-turn-anchor="${st.tIdx}">
                   ${st.toolsHtml}
                   ${replyHtml}
                   ${cardsHtml}

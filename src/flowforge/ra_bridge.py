@@ -44,9 +44,23 @@ def load_ra_config_data(config: FlowForgeConfig) -> dict[str, Any] | None:
         return None
 
 
+def _is_custom_stub_ra_bin(tbin: Path | None) -> bool:
+    """Detect if tests explicitly supplied a mock ra-thread script (otherwise run absorbed ledger in-process)."""
+    if tbin is None or not tbin.is_file():
+        return False
+    try:
+        head = tbin.read_text(encoding="utf-8", errors="ignore")[:512]
+        # The real production ra-thread delegates straight to ra_thread.cli.main
+        if "ra_thread.cli" in head or "flowforge.ledger" in head:
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def is_ra_enabled(config: FlowForgeConfig) -> bool:
-    hcfg, tbin = resolve_ra_paths(config)
-    return bool(hcfg and hcfg.is_file() and tbin and tbin.is_file())
+    hcfg, _tbin = resolve_ra_paths(config)
+    return bool(hcfg and hcfg.is_file())
 
 
 def available_harnesses(config: FlowForgeConfig) -> list[str]:
@@ -77,8 +91,20 @@ def run_ra_thread_json(
     hcfg, tbin = resolve_ra_paths(config)
     if harness_config_override is not None:
         hcfg = Path(harness_config_override).expanduser().resolve()
-    if tbin is None or not tbin.is_file():
-        raise FileNotFoundError("未配置或未找到 ra-thread 可执行脚本。")
+
+    # Stage 2: run absorbed flowforge.ledger in-process (zero subprocess overhead) unless a test overrides with a stub
+    if not _is_custom_stub_ra_bin(tbin):
+        from flowforge.ledger.service import run_ledger_json_inprocess
+
+        env_ov: dict[str, str] = {}
+        data = load_ra_config_data(config)
+        if data and isinstance(data.get("profiles"), dict):
+            cx = data["profiles"].get("codex")
+            if isinstance(cx, dict) and cx.get("codex_home") and "CODEX_HOME" not in os.environ:
+                env_ov["CODEX_HOME"] = str(Path(str(cx["codex_home"])).expanduser().resolve())
+        return run_ledger_json_inprocess(args, harness_config=hcfg, env_overrides=env_ov or None)
+
+    assert tbin is not None
     cmd = [sys.executable, str(tbin)]
     if hcfg is not None and hcfg.is_file():
         cmd.extend(["--config", str(hcfg)])

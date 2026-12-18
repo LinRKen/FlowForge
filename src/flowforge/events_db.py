@@ -492,6 +492,8 @@ class RuntimeStateDB:
                 con.close()
 
     def resolve_model_context_limit(self, harness: str, model: str | None) -> dict[str, Any] | None:
+        import fnmatch
+
         h = str(harness or "").strip().lower()
         m = str(model or "").strip()
         candidates = []
@@ -499,13 +501,25 @@ class RuntimeStateDB:
             candidates.append(f"{h}::{m}")
         if m:
             candidates.append(f"*::{m}")
-        if h:
-            candidates.append(f"{h}::*")
-        candidates.append("*::*")
         with self._lock:
             con = self._connect()
             try:
                 for key in candidates:
+                    row = con.execute(
+                        "SELECT * FROM model_context_limits WHERE limit_key = ?", (key,)
+                    ).fetchone()
+                    if row is not None:
+                        return dict(row)
+                # Glob wildcard patterns like gpt-* or gemini-4-* (specific harness first, then *)
+                if m:
+                    rows = con.execute(
+                        "SELECT * FROM model_context_limits WHERE model LIKE '%*%' OR model LIKE '%?%'"
+                    ).fetchall()
+                    for target_h in (h, "*"):
+                        for row in rows:
+                            if row["harness"] == target_h and row["model"] != "*" and fnmatch.fnmatch(m, row["model"]):
+                                return dict(row)
+                for key in ([f"{h}::*"] if h else []) + ["*::*"]:
                     row = con.execute(
                         "SELECT * FROM model_context_limits WHERE limit_key = ?", (key,)
                     ).fetchone()
