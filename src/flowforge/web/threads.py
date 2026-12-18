@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import threading
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from flowforge.agy.ids import validate_conversation_id
 from flowforge.agy.runner import resolve_agy_executable
 from flowforge.config import FlowForgeConfig
+from flowforge.defaults import DEFAULT_SKILLS_DIR
+from flowforge.skills import collect_skill_ancestors, discover_skills, parse_skill_markdown
 
 WORKBENCH_COMMANDS: tuple[dict[str, Any], ...] = (
     {
@@ -88,46 +93,6 @@ WORKBENCH_COMMANDS: tuple[dict[str, Any], ...] = (
 
 AGY_PROMPT_COMMANDS: tuple[dict[str, Any], ...] = (
     {
-        "command": "/plan",
-        "name": "plan",
-        "category": "agy",
-        "description": "在执行前制定分步实现计划",
-        "usage": "/plan <需求描述>",
-        "source_path": None,
-    },
-    {
-        "command": "/grill-me",
-        "name": "grill-me",
-        "category": "agy",
-        "description": "通过交互式追问澄清需求边界与设计决策",
-        "usage": "/grill-me <主题>",
-        "source_path": None,
-    },
-    {
-        "command": "/goal",
-        "name": "goal",
-        "category": "agy",
-        "description": "启动长程深度目标执行模式",
-        "usage": "/goal <目标描述>",
-        "source_path": None,
-    },
-    {
-        "command": "/boost",
-        "name": "boost",
-        "category": "agy",
-        "description": "针对复杂任务启用多视角深度思考与严格核验",
-        "usage": "/boost <任务描述>",
-        "source_path": None,
-    },
-    {
-        "command": "/learn",
-        "name": "learn",
-        "category": "agy",
-        "description": "把本轮修正或最佳做法沉淀为持久化规则或技能",
-        "usage": "/learn <要点>",
-        "source_path": None,
-    },
-    {
         "command": "/schedule",
         "name": "schedule",
         "category": "agy",
@@ -140,111 +105,53 @@ AGY_PROMPT_COMMANDS: tuple[dict[str, Any], ...] = (
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
     """Parse top-level YAML frontmatter keys cleanly without third-party dependencies."""
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return {}
-    end_idx: int | None = None
-    for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
-            end_idx = idx
-            break
-    if end_idx is None:
-        return {}
-
-    data: dict[str, str] = {}
-    current_key: str | None = None
-    buf: list[str] = []
-
-    def _flush() -> None:
-        nonlocal current_key, buf
-        if current_key is not None:
-            data[current_key] = " ".join(part.strip() for part in buf if part.strip()).strip()
-        current_key = None
-        buf = []
-
-    for line in lines[1:end_idx]:
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        if not line[0].isspace() and ":" in line:
-            _flush()
-            key, val = line.split(":", 1)
-            k = key.strip()
-            v = val.strip()
-            if v in (">-", ">", "|", "|-"):
-                current_key = k
-                buf = []
-            else:
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in {"'", '"'}:
-                    v = v[1:-1]
-                data[k] = v.strip()
-        elif current_key is not None:
-            buf.append(line)
-    _flush()
-    return data
+    fm, _ = parse_skill_markdown(text)
+    return fm
 
 
 def _collect_skill_ancestors(cwd: Path) -> list[Path]:
     """Collect directories walking up from cwd to the nearest .git root."""
-    resolved = cwd.expanduser().resolve()
-    if not resolved.exists():
-        return []
-    if resolved.is_file():
-        resolved = resolved.parent
-
-    candidates = [resolved, *resolved.parents]
-    chain: list[Path] = []
-    for folder in candidates:
-        chain.append(folder)
-        if (folder / ".git").exists():
-            return chain
-    return [resolved]
+    return collect_skill_ancestors(cwd, isolated_cwd=False)
 
 
-def discover_slash_commands(cwd: Path | None) -> list[dict[str, Any]]:
-    """Return workbench commands, discovered workspace skills, and native AGY commands."""
+def discover_slash_commands(
+    cwd: Path | None,
+    *,
+    global_skills_dir: Path | None = DEFAULT_SKILLS_DIR,
+    disabled_skills: Iterable[str] = (),
+    isolated_cwd: bool = False,
+    harness: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return workbench commands, discovered workspace/global skills, and native AGY commands."""
     commands: list[dict[str, Any]] = [dict(item) for item in WORKBENCH_COMMANDS]
     seen_commands = {item["command"] for item in commands}
+    disabled_set = {str(s).strip().lower() for s in disabled_skills if isinstance(s, str) and s.strip()}
 
-    if cwd is not None:
-        seen_skills: set[str] = set()
-        for ancestor in _collect_skill_ancestors(cwd):
-            for skill_folder_name in (".agents", ".agent"):
-                skills_dir = ancestor / skill_folder_name / "skills"
-                if not skills_dir.is_dir():
-                    continue
-                for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name):
-                    if not entry.is_dir():
-                        continue
-                    skill_md = entry / "SKILL.md"
-                    if not skill_md.is_file():
-                        continue
-                    try:
-                        fm = _parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
-                    except OSError:
-                        continue
-                    skill_name = (fm.get("name") or entry.name).strip()
-                    if not skill_name or skill_name in seen_skills:
-                        continue
-                    seen_skills.add(skill_name)
-                    cmd = f"/{skill_name}"
-                    if cmd in seen_commands:
-                        continue
-                    seen_commands.add(cmd)
-                    commands.append(
-                        {
-                            "command": cmd,
-                            "name": skill_name,
-                            "category": "skill",
-                            "description": fm.get("description") or f"激活工作区技能 {skill_name}",
-                            "usage": f"{cmd} [附加说明]",
-                            "source_path": str(skill_md),
-                        }
-                    )
+    for skill in discover_skills(cwd, global_skills_dir=global_skills_dir, isolated_cwd=isolated_cwd):
+        if skill.name.lower() in disabled_set:
+            continue
+        if skill.command in seen_commands:
+            continue
+        seen_commands.add(skill.command)
+        commands.append(
+            {
+                "command": skill.command,
+                "name": skill.name,
+                "category": "skill",
+                "scope": skill.scope,
+                "invocation": skill.invocation,
+                "description": skill.description,
+                "usage": f"{skill.command} [附加说明]",
+                "source_path": str(skill.skill_md),
+            }
+        )
 
-    for item in AGY_PROMPT_COMMANDS:
-        if item["command"] not in seen_commands:
-            seen_commands.add(item["command"])
-            commands.append(dict(item))
+    eff_harness = str(harness).strip().lower() if harness is not None else None
+    if eff_harness is None or eff_harness == "agy":
+        for item in AGY_PROMPT_COMMANDS:
+            if item["command"] not in seen_commands:
+                seen_commands.add(item["command"])
+                commands.append(dict(item))
 
     return commands
 
@@ -297,11 +204,13 @@ def load_threads_registry(threads_file: Path | None) -> dict[str, Any]:
                     bindings[str(hk)] = dict(hv) if isinstance(hv, dict) else None
             if (not isinstance(conv_id, str) or not conv_id.strip()) and isinstance(bindings.get(active_harness), dict):
                 conv_id = bindings[active_harness].get("session_id")
+            if (not isinstance(conv_id, str) or not conv_id.strip()) and item.get("thread_type") == "chat":
+                conv_id = name.strip()
             if not isinstance(conv_id, str) or not conv_id.strip():
                 raise ValueError(f"threads[{idx}].conversation_id 不能为空。")
 
             norm_conv = validate_conversation_id(conv_id.strip())
-            if not bindings:
+            if raw_bindings is None:
                 bindings = {active_harness: {"session_id": norm_conv, "synced_up_to_seq": 0, "native_cursor": {}, "injected_keys": [], "pending_delta_from_seq": None}}
             active_b = bindings.get(active_harness) if isinstance(bindings.get(active_harness), dict) else {}
             pending_seq = active_b.get("pending_delta_from_seq") if isinstance(active_b, dict) else None
@@ -400,3 +309,54 @@ def compact_conversation(
             "stdout": "",
             "stderr": str(exc),
         }
+
+
+_RA_THREADS_IO_LOCK = threading.Lock()
+
+
+def rebind_ra_agy_session(
+    config: FlowForgeConfig,
+    thread_name: str,
+    agy_session_id: str,
+) -> bool:
+    """Atomically update the AGY session_id binding for a Ra thread in threads.json."""
+    if not thread_name or config.threads_file is None:
+        return False
+    target = Path(config.threads_file).expanduser().resolve()
+    if not target.is_file():
+        return False
+    clean_sid = validate_conversation_id(agy_session_id)
+    now_iso = datetime.now(config.timezone).isoformat(timespec="seconds")
+    with _RA_THREADS_IO_LOCK:
+        try:
+            doc = json.loads(target.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(doc, dict) or not isinstance(doc.get("threads"), list):
+            return False
+        updated = False
+        for item in doc["threads"]:
+            if not isinstance(item, dict) or item.get("name") != thread_name:
+                continue
+            bindings = item.get("bindings")
+            if not isinstance(bindings, dict):
+                bindings = {}
+                item["bindings"] = bindings
+            prev_agy = bindings.get("agy") if isinstance(bindings.get("agy"), dict) else {}
+            bindings["agy"] = {
+                "session_id": clean_sid,
+                "native_path": "",
+                "synced_up_to_seq": prev_agy.get("synced_up_to_seq", 0),
+                "native_cursor": {},
+                "injected_keys": list(prev_agy.get("injected_keys") or []),
+                "pending_delta_from_seq": None,
+            }
+            if item.get("active_harness", "agy") == "agy":
+                item["conversation_id"] = clean_sid
+            doc["updated_at"] = now_iso
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, target)
+            updated = True
+            break
+        return updated
