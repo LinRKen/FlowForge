@@ -136,6 +136,9 @@ def run_prompt(
     effort: str | None = None,
     dangerously_skip_permissions: bool = False,
     disable_slash_commands: bool = False,
+    no_server: bool = False,
+    add_dirs: list[str] | None = None,
+    command_wrapper: Callable[[list[str]], list[str]] | None = None,
     print_timeout: str | None = None,
     warn_after: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -177,6 +180,13 @@ def run_prompt(
         command_list.append("--dangerously-skip-permissions")
     if disable_slash_commands:
         command_list.append("--disable-slash-commands")
+    if no_server:
+        command_list.append("--no-server")
+    for extra_dir in add_dirs or []:
+        if extra_dir and str(extra_dir).strip():
+            command_list.extend(["--add-dir", str(extra_dir).strip()])
+    if command_wrapper is not None:
+        command_list = list(command_wrapper(command_list))
     command = tuple(command_list)
 
     invocation_id = uuid4().hex
@@ -221,6 +231,7 @@ def run_prompt(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        start_new_session=True,
     )
     if on_process is not None:
         on_process(proc)

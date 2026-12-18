@@ -1,13 +1,15 @@
-"""Background run execution coordinator, unified conversation SSE hub, and SIGINT control."""
+"""Unified conversation execution coordinator, SQLite-backed SSE hub, message queue (B7), and two-stage interrupt (D4)."""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 import subprocess
 import threading
+import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -16,43 +18,118 @@ from uuid import uuid4
 
 from flowforge.agy.ids import validate_conversation_id
 from flowforge.config import ALLOWED_AGY_MODES, FlowForgeConfig
-from flowforge.ra_bridge import is_ra_enabled, sync_thread as ra_sync_thread
+from flowforge.errors import ExecutorError, RunConflictError
+from flowforge.events_db import RuntimeStateDB
+from flowforge.ra_bridge import (
+    append_turn_outcome_to_ledger,
+    is_ra_enabled,
+    sync_thread as ra_sync_thread,
+)
 from flowforge.runners import run_harness_turn
 from flowforge.teamwork.blackboard import maybe_refresh_group_blackboard
-from flowforge.executor.engine import (
-    ExecutorError,
-    RunConflictError,
-    _resolve_run_target,
-    abort_run,
-    pause_run,
-    resume_run,
-    start_run,
+from flowforge.web.chats import (
+    bind_initial_agy_session,
+    ensure_chat_harness_config,
+    resolve_any_thread_entry,
+    touch_chat_updated_at,
 )
-from flowforge.executor.plan import load_plan, validate_plan_mapping
-from flowforge.executor.state import RunStore
-from flowforge.web.chats import bind_initial_agy_session, ensure_chat_harness_config, resolve_any_thread_entry, touch_chat_updated_at
-from flowforge.web.checkpoints import capture_turn_before, clear_pre_rewind_backup, finalize_turn_checkpoint
-from flowforge.web.threads import rebind_ra_agy_session, resolve_thread_entry
-from flowforge.web.traces import TurnTraceCollector, append_trace_record, traces_dir_for_config
+from flowforge.web.checkpoints import (
+    capture_turn_before,
+    clear_pre_rewind_backup,
+    finalize_turn_checkpoint,
+)
+from flowforge.web.threads import rebind_ra_agy_session
+from flowforge.web.traces import (
+    TurnTraceCollector,
+    append_raw_trace_archive,
+    append_trace_record,
+    traces_dir_for_config,
+)
+
+
+def _list_linux_descendant_pids(root_pid: int) -> list[int]:
+    """Best-effort recursive scan of /proc/<pid>/task/*/children for Linux orphan cleanup."""
+    seen: set[int] = set()
+    queue: deque[int] = deque([root_pid])
+    descendants: list[int] = []
+    while queue:
+        pid = queue.popleft()
+        task_dir = Path(f"/proc/{pid}/task")
+        if not task_dir.is_dir():
+            continue
+        try:
+            for task in task_dir.iterdir():
+                ch_file = task / "children"
+                if not ch_file.is_file():
+                    continue
+                try:
+                    raw = ch_file.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                for tok in raw.split():
+                    if tok.isdigit():
+                        cpid = int(tok)
+                        if cpid != root_pid and cpid not in seen:
+                            seen.add(cpid)
+                            descendants.append(cpid)
+                            queue.append(cpid)
+        except OSError:
+            continue
+    return descendants
+
+
+def _signal_process_tree(proc: subprocess.Popen[str], sig: int) -> bool:
+    """Deliver signal to the process group (and Linux descendants if needed)."""
+    if proc.poll() is not None:
+        return False
+    sent = False
+    try:
+        pgid = os.getpgid(proc.pid)
+        if pgid > 0:
+            os.killpg(pgid, sig)
+            sent = True
+    except OSError:
+        pass
+    if not sent:
+        try:
+            proc.send_signal(sig)
+            sent = True
+        except OSError:
+            pass
+    if sig in (signal.SIGTERM, signal.SIGKILL):
+        for cpid in _list_linux_descendant_pids(proc.pid):
+            try:
+                os.kill(cpid, sig)
+            except OSError:
+                pass
+    return sent
 
 
 class RunManager:
-    """Manage background executor runs, live workbench chat turns, and SSE subscribers."""
+    """Manage live chat/Build turns, SQLite monotonic SSE events, FIFO message queues, and safe interrupts."""
 
-    def __init__(self, config: FlowForgeConfig, *, max_history: int = 500) -> None:
+    def __init__(
+        self,
+        config: FlowForgeConfig,
+        *,
+        max_history: int = 800,
+        interrupt_grace_seconds: float = 4.5,
+        interrupt_term_seconds: float = 2.0,
+    ) -> None:
         self.config = config
         self._max_history = max_history
+        self._interrupt_grace_seconds = max(0.2, float(interrupt_grace_seconds))
+        self._interrupt_term_seconds = max(0.2, float(interrupt_term_seconds))
         self._lock = threading.RLock()
-        self._active_threads: dict[str, threading.Thread] = {}
-        self._active_procs: dict[str, subprocess.Popen[str]] = {}
-        self._history: dict[str, deque[dict[str, Any]]] = {}
-        self._subscribers: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]] = {}
+
+        db_path = config.runs_dir.expanduser().resolve().parent / "events.sqlite3"
+        self.state_db = RuntimeStateDB(db_path)
 
         # Per-conversation unified runtime state, mutex, and SSE broadcast channels
-        self._run_to_conv: dict[str, str] = {}
         self._conv_active: dict[str, dict[str, Any]] = {}
         self._conv_threads: dict[str, threading.Thread] = {}
         self._conv_procs: dict[str, subprocess.Popen[str]] = {}
+        self._conv_collectors: dict[str, TurnTraceCollector] = {}
         self._conv_history: dict[str, deque[dict[str, Any]]] = {}
         self._conv_subscribers: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]] = {}
         self._external_active_threads: dict[str, dict[str, Any]] = {}
@@ -60,11 +137,6 @@ class RunManager:
 
     def set_on_chat_idle(self, cb: Callable[[str], None] | None) -> None:
         self._on_chat_idle_cb = cb
-
-    def is_active(self, run_id: str) -> bool:
-        with self._lock:
-            th = self._active_threads.get(run_id)
-            return th is not None and th.is_alive()
 
     def is_conversation_active(self, conversation_id: str) -> bool:
         conv_id = validate_conversation_id(conversation_id)
@@ -111,7 +183,7 @@ class RunManager:
         cwd: str,
         prompt: str,
     ) -> bool:
-        """Reserve an exclusive logical thread slot for a War Room branch turn."""
+        """Reserve an exclusive logical thread slot for a War Room / Build group branch turn."""
         cleaned = str(thread_name or "").strip()
         if not cleaned:
             return False
@@ -152,10 +224,19 @@ class RunManager:
         with self._lock:
             slot = self._conv_active.get(conv_id)
             if slot is None:
-                return {"active": False, "conversation_id": conv_id}
+                return {
+                    "active": False,
+                    "conversation_id": conv_id,
+                    "queue_length": len(self.state_db.list_queue(conv_id)),
+                }
             proc = self._conv_procs.get(conv_id)
             pid = proc.pid if (proc is not None and proc.poll() is None) else slot.get("pid")
-            return {"active": True, **slot, "pid": pid}
+            return {
+                "active": True,
+                **slot,
+                "pid": pid,
+                "queue_length": len(self.state_db.list_queue(conv_id)),
+            }
 
     def list_active_conversations(self) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -186,9 +267,6 @@ class RunManager:
     def active_task_count(self) -> int:
         with self._lock:
             live_ids: set[int] = set()
-            for th in self._active_threads.values():
-                if th.is_alive():
-                    live_ids.add(id(th))
             for th in self._conv_threads.values():
                 if th.is_alive():
                     live_ids.add(id(th))
@@ -227,29 +305,18 @@ class RunManager:
             agy_warn_after=warn_after,
         )
 
-    def _publish(self, run_id: str, event: dict[str, Any]) -> None:
-        stamped = {
-            **event,
-            "emitted_at": datetime.now(self.config.timezone).isoformat(timespec="milliseconds"),
-        }
-        with self._lock:
-            buf = self._history.setdefault(run_id, deque(maxlen=self._max_history))
-            buf.append(stamped)
-            subs = list(self._subscribers.get(run_id, ()))
-        for loop, queue in subs:
-            try:
-                loop.call_soon_threadsafe(queue.put_nowait, stamped)
-            except RuntimeError:
-                pass
-
-    def _publish_conv(self, conv_id: str, event: dict[str, Any]) -> None:
-        stamped = {
+    def _publish_conv(self, conv_id: str, event: dict[str, Any]) -> dict[str, Any]:
+        base = {
             **event,
             "conversation_id": conv_id,
             "emitted_at": datetime.now(self.config.timezone).isoformat(timespec="milliseconds"),
         }
+        try:
+            stamped = self.state_db.append_event(f"conv:{conv_id}", base)
+        except Exception:
+            stamped = base
         with self._lock:
-            buf = self._conv_history.setdefault(conv_id, deque(maxlen=800))
+            buf = self._conv_history.setdefault(conv_id, deque(maxlen=self._max_history))
             buf.append(stamped)
             subs = list(self._conv_subscribers.get(conv_id, ()))
         for loop, queue in subs:
@@ -257,36 +324,24 @@ class RunManager:
                 loop.call_soon_threadsafe(queue.put_nowait, stamped)
             except RuntimeError:
                 pass
-
-    def subscribe(
-        self, run_id: str, loop: asyncio.AbstractEventLoop
-    ) -> tuple[list[dict[str, Any]], asyncio.Queue[dict[str, Any] | None]]:
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        with self._lock:
-            history = list(self._history.get(run_id, ()))
-            self._subscribers.setdefault(run_id, set()).add((loop, queue))
-        return history, queue
-
-    def unsubscribe(
-        self,
-        run_id: str,
-        loop: asyncio.AbstractEventLoop,
-        queue: asyncio.Queue[dict[str, Any] | None],
-    ) -> None:
-        with self._lock:
-            subs = self._subscribers.get(run_id)
-            if subs is not None:
-                subs.discard((loop, queue))
-                if not subs:
-                    self._subscribers.pop(run_id, None)
+        return stamped
 
     def subscribe_conversation(
-        self, conv_id: str, loop: asyncio.AbstractEventLoop
+        self,
+        conv_id: str,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        from_seq: int | None = None,
     ) -> tuple[list[dict[str, Any]], asyncio.Queue[dict[str, Any] | None]]:
         cid = validate_conversation_id(conv_id)
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         with self._lock:
-            history = list(self._conv_history.get(cid, ()))
+            if from_seq is not None and from_seq > 0:
+                history = self.state_db.replay_events(f"conv:{cid}", from_seq_exclusive=from_seq)
+            else:
+                history = list(self._conv_history.get(cid, ()))
+                if not history:
+                    history = self.state_db.replay_events(f"conv:{cid}", from_seq_exclusive=0, limit=200)
             self._conv_subscribers.setdefault(cid, set()).add((loop, queue))
         return history, queue
 
@@ -304,13 +359,6 @@ class RunManager:
                 if not subs:
                     self._conv_subscribers.pop(cid, None)
 
-    def _set_process(self, run_id: str, proc: subprocess.Popen[str] | None) -> None:
-        with self._lock:
-            if proc is None:
-                self._active_procs.pop(run_id, None)
-            else:
-                self._active_procs[run_id] = proc
-
     def _set_conv_process(self, conv_id: str, proc: subprocess.Popen[str] | None) -> None:
         with self._lock:
             if proc is None:
@@ -322,266 +370,95 @@ class RunManager:
                 if conv_id in self._conv_active:
                     self._conv_active[conv_id]["pid"] = proc.pid
 
-    def _forward_plan_event(
-        self, run_id: str, conv_id: str, ev: dict[str, Any], *, harness: str = "agy"
-    ) -> None:
-        if ev.get("type") == "unit_start":
-            with self._lock:
-                slot = self._conv_active.get(conv_id)
-                if slot is not None:
-                    slot["unit_id"] = ev.get("unit_id")
-                    slot["caption"] = ev.get("caption")
-        payload = {"harness": ev.get("harness") or harness, **ev}
-        self._publish(run_id, payload)
-        self._publish_conv(conv_id, {**payload, "source": "flowforge"})
-
-    def start_async(
+    # ------------------------------------------------------------------
+    # B7 Per-Conversation FIFO Message Queue
+    # ------------------------------------------------------------------
+    def enqueue_chat_message(
         self,
+        conv_id: str,
         *,
-        plan_path: Path,
-        project_root: Path,
-        conversation_id: str,
-        pause_after: Sequence[int] = (),
-        run_id: str | None = None,
+        prompt: str,
+        cwd: Path | str,
+        thread_entry: dict[str, Any] | None = None,
         harness: str | None = None,
+        model: str | None = None,
         effort: str | None = None,
-        issue_exit_codes: Sequence[int] = (),
+        mode: str | None = None,
+        images: list[str] | None = None,
         overrides: dict[str, Any] | None = None,
-    ) -> str:
-        eff_cfg = self._effective_config(overrides)
-        conv_id = validate_conversation_id(conversation_id)
-        resolved_project = Path(project_root).expanduser().resolve()
-        if not resolved_project.is_dir():
-            raise ExecutorError(f"目标项目目录不存在：{resolved_project}")
-        resolved_plan = Path(plan_path).expanduser().resolve()
-        plan = load_plan(resolved_plan)
-        for bp_id in pause_after:
-            plan.index_of_id(bp_id)
+    ) -> dict[str, Any]:
+        cid = validate_conversation_id(conv_id)
+        tname = str(thread_entry.get("name") or "") if isinstance(thread_entry, dict) else ""
+        item = self.state_db.enqueue_message(
+            cid,
+            prompt=prompt,
+            thread_name=tname,
+            cwd=str(Path(cwd).expanduser().resolve()),
+            harness=harness,
+            model=model,
+            effort=effort,
+            mode=mode,
+            images=images,
+            overrides=overrides,
+        )
+        self._publish_conv(cid, {"type": "queue_updated", "items": self.state_db.list_queue(cid)})
+        return item
 
-        stamp = datetime.now(eff_cfg.timezone).strftime("%Y%m%d-%H%M%S")
-        rid = validate_conversation_id(run_id) if run_id else f"run-{stamp}-{uuid4().hex[:6]}"
-        store = RunStore(eff_cfg.runs_dir, rid)
-        if store.run_dir.exists():
-            raise RunConflictError(f"run 目录已存在：{rid}")
+    def list_queued_messages(self, conv_id: str) -> list[dict[str, Any]]:
+        cid = validate_conversation_id(conv_id)
+        return self.state_db.list_queue(cid)
 
-        ready = threading.Event()
-        errors: list[BaseException] = []
+    def update_queued_message(self, conv_id: str, item_id: str, *, prompt: str) -> dict[str, Any] | None:
+        cid = validate_conversation_id(conv_id)
+        updated = self.state_db.update_queued_message(cid, item_id, prompt=prompt)
+        if updated is not None:
+            self._publish_conv(cid, {"type": "queue_updated", "items": self.state_db.list_queue(cid)})
+        return updated
 
-        with self._lock:
-            if rid in self._active_threads and self._active_threads[rid].is_alive():
-                raise RunConflictError(f"run {rid} 已在运行中。")
-            pre_entry = resolve_thread_entry(eff_cfg.threads_file, conv_id)
-            if self.is_conversation_active(conv_id) or (pre_entry and self.is_thread_active(pre_entry)):
-                raise RunConflictError(f"会话 {conv_id} 正在执行中，请先等待完成或停止后再启动新任务。")
-            final_conv_id, eff_harness, resolved_entry = _resolve_run_target(
-                eff_cfg,
-                conversation_id=conv_id,
-                harness=harness,
-                thread_name=pre_entry["name"] if pre_entry else None,
-                allow_switch=True,
+    def delete_queued_message(self, conv_id: str, item_id: str) -> bool:
+        cid = validate_conversation_id(conv_id)
+        ok = self.state_db.delete_queued_message(cid, item_id)
+        if ok:
+            self._publish_conv(cid, {"type": "queue_updated", "items": self.state_db.list_queue(cid)})
+        return ok
+
+    def clear_queued_messages(self, conv_id: str) -> int:
+        cid = validate_conversation_id(conv_id)
+        count = self.state_db.clear_queue(cid)
+        if count > 0:
+            self._publish_conv(cid, {"type": "queue_updated", "items": []})
+        return count
+
+    def _maybe_dispatch_next_queued(self, conv_id: str, *, thread_name: str, fallback_cwd: Path) -> None:
+        """Auto-dispatch the next FIFO queued message when a turn finishes cleanly."""
+        nxt = self.state_db.pop_next_queued(conv_id)
+        if nxt is None:
+            return
+        self._publish_conv(conv_id, {"type": "queue_updated", "items": self.state_db.list_queue(conv_id)})
+        fresh_entry = resolve_any_thread_entry(self.config, thread_name or conv_id)
+        target_cid = str((fresh_entry or {}).get("conversation_id") or conv_id)
+        target_cwd = Path(nxt.get("cwd") or (fresh_entry or {}).get("cwd") or fallback_cwd)
+        overrides = dict(nxt.get("overrides") or {})
+        if nxt.get("model"):
+            overrides["model"] = nxt["model"]
+        if nxt.get("mode"):
+            overrides["mode"] = nxt["mode"]
+        try:
+            self.send_chat_async(
+                conversation_id=target_cid,
+                cwd=target_cwd,
+                prompt=str(nxt["prompt"]),
+                overrides=overrides,
+                harness=nxt.get("harness"),
+                effort=nxt.get("effort"),
+                images=nxt.get("images") or None,
+                thread_entry=fresh_entry,
             )
-            if self.is_conversation_active(final_conv_id):
-                raise RunConflictError(f"会话 {final_conv_id} 正在执行中，请先等待完成或停止后再启动新任务。")
-            resolved_tname = resolved_entry["name"] if resolved_entry else None
-
-            def _on_event(ev: dict[str, Any]) -> None:
-                if not ready.is_set():
-                    ready.set()
-                self._forward_plan_event(rid, final_conv_id, ev, harness=eff_harness)
-
-            def _on_process(proc: subprocess.Popen[str] | None) -> None:
-                self._set_process(rid, proc)
-                self._set_conv_process(final_conv_id, proc)
-
-            def _worker() -> None:
-                try:
-                    start_run(
-                        plan_path=resolved_plan,
-                        project_root=resolved_project,
-                        conversation_id=final_conv_id,
-                        pause_after=list(pause_after),
-                        run_id=rid,
-                        harness=eff_harness,
-                        effort=effort,
-                        thread_name=resolved_tname,
-                        config=eff_cfg,
-                        issue_exit_codes=list(issue_exit_codes),
-                        on_event=_on_event,
-                        on_process=_on_process,
-                    )
-                except BaseException as exc:
-                    errors.append(exc)
-                    err_ev = {"type": "runner_error", "run_id": rid, "harness": eff_harness, "error": str(exc)}
-                    self._publish(rid, err_ev)
-                    self._publish_conv(final_conv_id, {**err_ev, "source": "flowforge"})
-                finally:
-                    ready.set()
-                    self._set_process(rid, None)
-                    self._set_conv_process(final_conv_id, None)
-                    with self._lock:
-                        self._active_threads.pop(rid, None)
-                        self._conv_threads.pop(final_conv_id, None)
-                        self._conv_active.pop(final_conv_id, None)
-                        self._run_to_conv.pop(rid, None)
-                    done_ev = {"type": "worker_done", "run_id": rid, "harness": eff_harness}
-                    self._publish(rid, done_ev)
-                    self._publish_conv(final_conv_id, {**done_ev, "source": "flowforge"})
-
-            thread = threading.Thread(target=_worker, name=f"ffa-run-{rid}", daemon=True)
-            self._active_threads[rid] = thread
-            self._conv_threads[final_conv_id] = thread
-            self._run_to_conv[rid] = final_conv_id
-            self._conv_active[final_conv_id] = {
-                "kind": "plan_run",
-                "id": rid,
-                "conversation_id": final_conv_id,
-                "harness": eff_harness,
-                "thread_name": resolved_tname,
-                "cwd": str(resolved_project),
-                "started_at": datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
-                "pid": None,
-                "unit_id": None,
-                "caption": None,
-            }
-            thread.start()
-
-        ready.wait(timeout=3.0)
-        if errors and not store.exists():
-            err = errors[0]
-            if isinstance(err, Exception):
-                raise err
-            raise RuntimeError(str(err))
-        return rid
-
-    def resume_async(
-        self,
-        run_id: str,
-        *,
-        action: str,
-        goto_unit_id: int | None = None,
-        confirm_state: bool = False,
-        pause_after: Sequence[int] | None = None,
-        harness: str | None = None,
-        effort: str | None = None,
-        issue_exit_codes: Sequence[int] = (),
-        overrides: dict[str, Any] | None = None,
-    ) -> str:
-        eff_cfg = self._effective_config(overrides)
-        store = RunStore(eff_cfg.runs_dir, run_id)
-        if not store.exists():
-            raise FileNotFoundError(f"找不到 run：{run_id}")
-
-        meta = store.read_meta()
-        conv_id = validate_conversation_id(meta["conversation_id"])
-        state = store.read_state()
-        if self.is_active(run_id) or state.get("status") == "running":
-            raise RunConflictError(f"run {run_id} 正在运行中。")
-        if state.get("status") == "aborted":
-            raise RunConflictError("该 run 已被中止（aborted），无法继续放行。")
-        if state.get("needs_state_confirmation") and not confirm_state:
-            raise ExecutorError("上次执行发生故障或中断，恢复前必须核对现实状态并勾选状态确认。")
-
-        plan = validate_plan_mapping(store.read_plan_snapshot())
-        if action not in {"next", "rerun", "goto"}:
-            raise ExecutorError(f"不支持的放行动作：{action!r}")
-        if action == "goto":
-            if goto_unit_id is None:
-                raise ExecutorError("使用 goto 动作时必须提供目标 unit_id。")
-            plan.index_of_id(goto_unit_id)
-        if pause_after is not None:
-            for bp_id in pause_after:
-                plan.index_of_id(bp_id)
-
-        old_harness = str(meta.get("harness") or "agy").strip().lower()
-        target_harness = (harness or old_harness).strip().lower()
-        eff_effort = effort if effort is not None else meta.get("effort")
-        ready = threading.Event()
-        errors: list[BaseException] = []
-
-        with self._lock:
-            if self.is_active(run_id):
-                raise RunConflictError(f"run {run_id} 正在运行中。")
-            pre_entry = resolve_thread_entry(eff_cfg.threads_file, meta.get("thread_name") or conv_id)
-            if self.is_conversation_active(conv_id) or (pre_entry and self.is_thread_active(pre_entry)):
-                raise RunConflictError(f"会话 {conv_id} 正在执行中，请先等待完成或停止后再继续放行。")
-            final_conv_id, eff_harness, resolved_entry = _resolve_run_target(
-                eff_cfg,
-                conversation_id=conv_id,
-                harness=target_harness,
-                thread_name=meta.get("thread_name") or (pre_entry["name"] if pre_entry else None),
-                allow_switch=True,
+        except Exception as exc:
+            self._publish_conv(
+                conv_id,
+                {"type": "queue_dispatch_error", "item_id": nxt.get("id"), "error": str(exc)},
             )
-            if self.is_conversation_active(final_conv_id):
-                raise RunConflictError(f"会话 {final_conv_id} 正在执行中，请先等待完成或停止后再继续放行。")
-            resolved_tname = resolved_entry["name"] if resolved_entry else meta.get("thread_name")
-
-            def _on_event(ev: dict[str, Any]) -> None:
-                if not ready.is_set():
-                    ready.set()
-                self._forward_plan_event(run_id, final_conv_id, ev, harness=eff_harness)
-
-            def _on_process(proc: subprocess.Popen[str] | None) -> None:
-                self._set_process(run_id, proc)
-                self._set_conv_process(final_conv_id, proc)
-
-            def _worker() -> None:
-                try:
-                    resume_run(
-                        run_id,
-                        action=action,
-                        goto_unit_id=goto_unit_id,
-                        confirm_state=confirm_state,
-                        pause_after=list(pause_after) if pause_after is not None else None,
-                        harness=eff_harness,
-                        effort=eff_effort,
-                        config=eff_cfg,
-                        issue_exit_codes=list(issue_exit_codes),
-                        on_event=_on_event,
-                        on_process=_on_process,
-                    )
-                except BaseException as exc:
-                    errors.append(exc)
-                    err_ev = {"type": "runner_error", "run_id": run_id, "harness": eff_harness, "error": str(exc)}
-                    self._publish(run_id, err_ev)
-                    self._publish_conv(final_conv_id, {**err_ev, "source": "flowforge"})
-                finally:
-                    ready.set()
-                    self._set_process(run_id, None)
-                    self._set_conv_process(final_conv_id, None)
-                    with self._lock:
-                        self._active_threads.pop(run_id, None)
-                        self._conv_threads.pop(final_conv_id, None)
-                        self._conv_active.pop(final_conv_id, None)
-                        self._run_to_conv.pop(run_id, None)
-                    done_ev = {"type": "worker_done", "run_id": run_id, "harness": eff_harness}
-                    self._publish(run_id, done_ev)
-                    self._publish_conv(final_conv_id, {**done_ev, "source": "flowforge"})
-
-            thread = threading.Thread(target=_worker, name=f"ffa-resume-{run_id}", daemon=True)
-            self._active_threads[run_id] = thread
-            self._conv_threads[final_conv_id] = thread
-            self._run_to_conv[run_id] = final_conv_id
-            self._conv_active[final_conv_id] = {
-                "kind": "plan_run",
-                "id": run_id,
-                "conversation_id": final_conv_id,
-                "harness": eff_harness,
-                "thread_name": resolved_tname,
-                "cwd": meta.get("project_root"),
-                "started_at": datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
-                "pid": None,
-                "unit_id": None,
-                "caption": None,
-            }
-            thread.start()
-
-        ready.wait(timeout=3.0)
-        if errors:
-            err = errors[0]
-            if isinstance(err, Exception):
-                raise err
-            raise RuntimeError(str(err))
-        return run_id
 
     def send_chat_async(
         self,
@@ -594,6 +471,10 @@ class RunManager:
         effort: str | None = None,
         images: list[str] | None = None,
         thread_entry: dict[str, Any] | None = None,
+        extra_instructions: str | None = None,
+        add_dirs: list[str] | None = None,
+        no_server: bool = False,
+        command_wrapper: Callable[[list[str]], list[str]] | None = None,
     ) -> str:
         """Execute a single interactive workbench prompt on conversation_id and broadcast SSE events."""
         eff_cfg = self._effective_config(overrides)
@@ -663,6 +544,7 @@ class RunManager:
                 },
             )
             ready.set()
+            turn_outcome = "failed"
             try:
                 res = run_harness_turn(
                     eff_harness,
@@ -680,6 +562,11 @@ class RunManager:
                     enable_skills=True,
                     print_timeout=eff_cfg.print_timeout,
                     warn_after=eff_cfg.agy_warn_after,
+                    extra_instructions=extra_instructions,
+                    add_dirs=add_dirs,
+                    no_server=no_server,
+                    command_wrapper=command_wrapper,
+                    state_db=self.state_db,
                     turn_meta={
                         "scope": "chat" if is_chat else "ra",
                         "chat_id": thread_name or conv_id,
@@ -694,8 +581,10 @@ class RunManager:
                     on_event=_on_event,
                     on_process=lambda proc: self._set_conv_process(conv_id, proc),
                 )
+                turn_outcome = res.outcome
                 final_conv_id = res.conversation_id or conv_id
                 collector.conversation_id = final_conv_id
+                traces_dir = traces_dir_for_config(eff_cfg)
                 try:
                     rec = collector.build_record(
                         response_text=res.response_text,
@@ -704,7 +593,9 @@ class RunManager:
                         outcome=res.outcome,
                     )
                     if rec is not None:
-                        append_trace_record(traces_dir_for_config(eff_cfg), rec)
+                        append_trace_record(traces_dir, rec)
+                    if collector.raw_events:
+                        append_raw_trace_archive(traces_dir, turn_id, collector.raw_events)
                 except Exception:
                     pass
                 if thread_name and eff_harness == "agy" and res.conversation_id and res.conversation_id != conv_id:
@@ -715,6 +606,7 @@ class RunManager:
                             rebind_ra_agy_session(eff_cfg, thread_name, res.conversation_id)
                     except Exception:
                         pass
+
                 sync_info: dict[str, Any] | None = None
                 can_sync = bool(
                     thread_name
@@ -731,15 +623,47 @@ class RunManager:
                         )
                     except Exception:
                         sync_info = None
+                elif res.outcome != "completed":
+                    # D1: NEVER lose interrupted / timed-out / failed turns from the canonical ledger!
+                    ledger_raw = (thread_entry or {}).get("ledger_file")
+                    if isinstance(ledger_raw, str) and ledger_raw:
+                        norm_status = "interrupted" if "interrupt" in str(res.outcome).lower() else "failed"
+                        try:
+                            appended_rec = append_turn_outcome_to_ledger(
+                                Path(ledger_raw),
+                                origin_harness=eff_harness,
+                                user_text=prompt,
+                                assistant_text=res.response_text,
+                                status=norm_status,
+                                error=res.error,
+                                tool_summary=collector.summarize_tools(),
+                                tool_evidence=collector.extract_tool_evidence(),
+                                turn_id=turn_id,
+                                token_usage=res.usage,
+                                ts=res.completed_at or started_at_iso,
+                            )
+                            sync_info = {
+                                "ok": True,
+                                "action": "record_noncompleted_turn",
+                                "ledger_seq": appended_rec.get("seq"),
+                                "status": norm_status,
+                            }
+                        except Exception:
+                            pass
+
                 cp_summary: dict[str, Any] | None = None
-                if is_chat and thread_name and res.outcome == "completed" and pre_snap is not None:
+                if is_chat and thread_name and pre_snap is not None:
                     try:
                         seq_val = (sync_info or {}).get("ledger_seq")
                         if not isinstance(seq_val, int) or seq_val <= 0:
                             fresh_entry = resolve_any_thread_entry(eff_cfg, thread_name)
                             lf = fresh_entry.get("ledger_file") if isinstance(fresh_entry, dict) else None
                             if isinstance(lf, str) and lf and Path(lf).is_file():
-                                seq_val = sum(1 for ln in Path(lf).read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+                                seq_val = sum(
+                                    1
+                                    for ln in Path(lf).read_text(encoding="utf-8", errors="replace").splitlines()
+                                    if ln.strip()
+                                )
                         if isinstance(seq_val, int) and seq_val > 0:
                             cp_summary = finalize_turn_checkpoint(
                                 eff_cfg,
@@ -751,6 +675,7 @@ class RunManager:
                             )
                     except Exception:
                         cp_summary = None
+
                 if is_chat and thread_name:
                     try:
                         touch_chat_updated_at(eff_cfg, thread_name)
@@ -758,6 +683,7 @@ class RunManager:
                         pass
                 if thread_entry and res.outcome == "completed":
                     maybe_refresh_group_blackboard(eff_cfg, thread_entry)
+
                 self._publish_conv(
                     conv_id,
                     {
@@ -775,21 +701,42 @@ class RunManager:
                         "usage": res.usage,
                         "permission_denied_detected": res.permission_denied_detected,
                         "tool_errors": list(res.tool_errors),
+                        "ssh_detected": collector.contains_ssh(),
                         "sync": sync_info,
                         "checkpoint": cp_summary,
                     },
                 )
             except BaseException as exc:
                 errors.append(exc)
+                turn_outcome = "failed"
+                traces_dir = traces_dir_for_config(eff_cfg)
                 try:
                     rec = collector.build_record(
                         completed_at=datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
                         outcome="failed",
                     )
                     if rec is not None:
-                        append_trace_record(traces_dir_for_config(eff_cfg), rec)
+                        append_trace_record(traces_dir, rec)
+                    if collector.raw_events:
+                        append_raw_trace_archive(traces_dir, turn_id, collector.raw_events)
                 except Exception:
                     pass
+                ledger_raw = (thread_entry or {}).get("ledger_file")
+                if isinstance(ledger_raw, str) and ledger_raw:
+                    try:
+                        append_turn_outcome_to_ledger(
+                            Path(ledger_raw),
+                            origin_harness=eff_harness,
+                            user_text=prompt,
+                            assistant_text="",
+                            status="failed",
+                            error=str(exc),
+                            tool_summary=collector.summarize_tools(),
+                            tool_evidence=collector.extract_tool_evidence(),
+                            turn_id=turn_id,
+                        )
+                    except Exception:
+                        pass
                 self._publish_conv(
                     conv_id,
                     {
@@ -807,6 +754,7 @@ class RunManager:
                 with self._lock:
                     self._conv_threads.pop(conv_id, None)
                     self._conv_active.pop(conv_id, None)
+                    self._conv_collectors.pop(conv_id, None)
                 self._publish_conv(
                     conv_id,
                     {
@@ -823,12 +771,16 @@ class RunManager:
                             cb(f"chat:{key_id}")
                         except Exception:
                             pass
+                # B7: Auto-dispatch next queued message ONLY when the turn completed cleanly
+                if turn_outcome == "completed":
+                    self._maybe_dispatch_next_queued(conv_id, thread_name=thread_name, fallback_cwd=resolved_cwd)
 
         with self._lock:
             if self.is_conversation_active(conv_id) or (thread_entry and self.is_thread_active(thread_entry)):
                 raise RunConflictError(f"会话 {conv_id} 正在执行中，请等待完成或先停止后再发送。")
             thread = threading.Thread(target=_worker, name=f"ffa-chat-{turn_id}", daemon=True)
             self._conv_threads[conv_id] = thread
+            self._conv_collectors[conv_id] = collector
             self._conv_active[conv_id] = {
                 "kind": "chat_turn",
                 "id": turn_id,
@@ -850,228 +802,88 @@ class RunManager:
             raise RuntimeError(str(err))
         return turn_id
 
-    def run_review_turn(
-        self,
-        *,
-        conversation_id: str,
-        cwd: Path,
-        prompt: str,
-        harness: str | None = None,
-        model: str | None = None,
-        effort: str | None = None,
-        overrides: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Run a synchronous read-only (mode='plan') review turn under thread mutex with Ra sync."""
-        merged_overrides = dict(overrides or {})
-        merged_overrides["mode"] = "plan"
-        merged_overrides["dangerously_skip_permissions"] = False
-        if model is not None:
-            merged_overrides["model"] = model
-        eff_cfg = self._effective_config(merged_overrides)
-        conv_id = validate_conversation_id(conversation_id)
-        resolved_cwd = Path(cwd).expanduser().resolve()
-        if not resolved_cwd.is_dir():
-            raise ExecutorError(f"目标项目目录不存在：{resolved_cwd}")
-
-        review_id = f"review-{uuid4().hex[:8]}"
-        with self._lock:
-            pre_entry = resolve_thread_entry(eff_cfg.threads_file, conv_id)
-            if self.is_conversation_active(conv_id) or (pre_entry and self.is_thread_active(pre_entry)):
-                raise RunConflictError(f"会话 {conv_id} 正在执行中，请先停机后再发送评审。")
-            final_conv_id, eff_harness, resolved_entry = _resolve_run_target(
-                eff_cfg,
-                conversation_id=conv_id,
-                harness=harness,
-                thread_name=pre_entry["name"] if pre_entry else None,
-                allow_switch=True,
-            )
-            if self.is_conversation_active(final_conv_id):
-                raise RunConflictError(f"会话 {final_conv_id} 正在执行中，请先停机后再发送评审。")
-            resolved_tname = resolved_entry["name"] if resolved_entry else None
-            self._conv_active[final_conv_id] = {
-                "kind": "plan_review",
-                "id": review_id,
-                "conversation_id": final_conv_id,
-                "harness": eff_harness,
-                "thread_name": resolved_tname,
-                "cwd": str(resolved_cwd),
-                "started_at": datetime.now(eff_cfg.timezone).isoformat(timespec="seconds"),
-                "pid": None,
-            }
-
-        review_started_at = datetime.now(eff_cfg.timezone).isoformat(timespec="seconds")
-        collector = TurnTraceCollector(
-            trace_id=review_id,
-            conversation_id=final_conv_id,
-            harness=eff_harness,
-            prompt=prompt,
-            thread_name=resolved_tname,
-            started_at=review_started_at,
-        )
-
-        def _on_review_event(ev: dict[str, Any]) -> None:
-            collector.ingest_event(ev)
-            self._publish_conv(
-                final_conv_id,
-                {
-                    "type": "stream_event",
-                    "turn_id": review_id,
-                    "source": "plan_review",
-                    "harness": eff_harness,
-                    "payload": ev,
-                },
-            )
-
-        try:
-            self._publish_conv(
-                final_conv_id,
-                {
-                    "type": "chat_start",
-                    "turn_id": review_id,
-                    "source": "plan_review",
-                    "harness": eff_harness,
-                    "thread_name": resolved_tname,
-                    "prompt": prompt,
-                    "cwd": str(resolved_cwd),
-                },
-            )
-            res = run_harness_turn(
-                eff_harness,
-                prompt,
-                conversation_id=final_conv_id,
-                cwd=resolved_cwd,
-                config=eff_cfg,
-                thread_entry=resolved_entry,
-                mode="plan",
-                model=eff_cfg.agy_model,
-                effort=effort,
-                dangerously_skip_permissions=False,
-                print_timeout=eff_cfg.print_timeout,
-                warn_after=eff_cfg.agy_warn_after,
-                turn_meta={
-                    "scope": "plan_review",
-                    "conv_id": final_conv_id,
-                    "thread_name": resolved_tname,
-                    "cwd": str(resolved_cwd),
-                    "mode": "plan",
-                    "model": eff_cfg.agy_model,
-                    "effort": effort,
-                },
-                on_event=_on_review_event,
-                on_process=lambda proc: self._set_conv_process(final_conv_id, proc),
-            )
-            try:
-                rec = collector.build_record(
-                    response_text=res.response_text,
-                    completed_at=res.completed_at,
-                    duration_seconds=res.duration_seconds,
-                    outcome=res.outcome,
-                )
-                if rec is not None:
-                    append_trace_record(traces_dir_for_config(eff_cfg), rec)
-            except Exception:
-                pass
-            if resolved_tname and is_ra_enabled(eff_cfg) and res.outcome == "completed":
-                try:
-                    ra_sync_thread(eff_cfg, resolved_tname, from_harness=eff_harness)
-                except Exception:
-                    pass
-            self._publish_conv(
-                final_conv_id,
-                {
-                    "type": "chat_end",
-                    "turn_id": review_id,
-                    "source": "plan_review",
-                    "harness": eff_harness,
-                    "thread_name": resolved_tname,
-                    "outcome": res.outcome,
-                    "returncode": res.returncode,
-                    "response_text": res.response_text,
-                    "error": res.error,
-                    "duration_seconds": res.duration_seconds,
-                },
-            )
-            return {
-                "harness": eff_harness,
-                "conversation_id": final_conv_id,
-                "outcome": res.outcome,
-                "response_text": res.response_text,
-                "error": res.error,
-            }
-        finally:
-            self._set_conv_process(final_conv_id, None)
-            with self._lock:
-                self._conv_active.pop(final_conv_id, None)
-            self._publish_conv(
-                final_conv_id,
-                {
-                    "type": "worker_done",
-                    "turn_id": review_id,
-                    "source": "plan_review",
-                    "harness": eff_harness,
-                },
-            )
-
-    def request_soft_pause(self, run_id: str, *, reason: str | None = None) -> Path:
-        store = RunStore(self.config.runs_dir, run_id)
-        if not store.exists():
-            raise FileNotFoundError(f"找不到 run：{run_id}")
-        flag = pause_run(run_id, config=self.config, reason=reason)
-        self._publish(run_id, {"type": "pause_requested", "run_id": run_id, "reason": reason})
-        return flag
-
-    def interrupt_run(self, run_id: str) -> bool:
-        """Send real SIGINT to the currently active child process for run_id."""
-        with self._lock:
-            proc = self._active_procs.get(run_id)
-            conv_id = self._run_to_conv.get(run_id)
-        if proc is None or proc.poll() is not None:
-            return False
-        try:
-            proc.send_signal(signal.SIGINT)
-        except OSError:
-            return False
-        self._publish(run_id, {"type": "interrupt_sent", "run_id": run_id})
-        if conv_id is not None:
-            self._publish_conv(conv_id, {"type": "interrupt_sent", "run_id": run_id, "source": "flowforge"})
-        return True
-
-    def interrupt_conversation(self, conversation_id: str) -> bool:
-        """Send real SIGINT to whichever child process currently holds conversation_id."""
+    def interrupt_conversation(self, conversation_id: str) -> dict[str, Any]:
+        """D4: Two-stage process-group interrupt (SIGINT -> grace -> SIGTERM -> SIGKILL + orphan sweep)."""
         conv_id = validate_conversation_id(conversation_id)
         with self._lock:
             proc = self._conv_procs.get(conv_id)
             slot = dict(self._conv_active.get(conv_id) or {})
+            collector = self._conv_collectors.get(conv_id)
         if proc is None or proc.poll() is not None:
-            return False
-        try:
-            proc.send_signal(signal.SIGINT)
-        except OSError:
-            return False
-        self._publish_conv(conv_id, {"type": "interrupt_sent", "id": slot.get("id")})
-        if slot.get("kind") == "plan_run" and slot.get("id"):
-            self._publish(str(slot["id"]), {"type": "interrupt_sent", "run_id": slot["id"]})
-        return True
+            return {"interrupted": False, "ssh_detected": False}
 
-    def abort(self, run_id: str) -> dict[str, Any]:
-        store = RunStore(self.config.runs_dir, run_id)
-        if not store.exists():
-            raise FileNotFoundError(f"找不到 run：{run_id}")
-        if self.is_active(run_id):
-            raise RunConflictError("该 run 正在运行中，请先软暂停或立即中断后再中止。")
-        state = abort_run(run_id, config=self.config)
-        self._publish(run_id, {"type": "run_aborted", "run_id": run_id, "status": "aborted"})
-        return state
+        ssh_detected = bool(collector is not None and collector.contains_ssh())
+        sent = _signal_process_tree(proc, signal.SIGINT)
+        if not sent:
+            return {"interrupted": False, "ssh_detected": ssh_detected}
+
+        notice = (
+            "已发送温和停止 (SIGINT)；检测到本轮含 SSH 远端命令，仅停止本地 Agent，远端后台任务未受影响。"
+            if ssh_detected
+            else "已发送温和停止 (SIGINT)，等待进程组安全落盘退出..."
+        )
+        self._publish_conv(
+            conv_id,
+            {
+                "type": "interrupt_sent",
+                "id": slot.get("id"),
+                "stage": "sigint",
+                "ssh_detected": ssh_detected,
+                "message": notice,
+            },
+        )
+
+        def _escalate() -> None:
+            deadline = time.monotonic() + self._interrupt_grace_seconds
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    return
+                time.sleep(0.1)
+            if proc.poll() is not None:
+                return
+            _signal_process_tree(proc, signal.SIGTERM)
+            self._publish_conv(
+                conv_id,
+                {
+                    "type": "interrupt_escalated",
+                    "id": slot.get("id"),
+                    "stage": "sigterm",
+                    "ssh_detected": ssh_detected,
+                    "message": "温和停止超时，已自动升级为 SIGTERM 清理本地进程组...",
+                },
+            )
+            term_deadline = time.monotonic() + self._interrupt_term_seconds
+            while time.monotonic() < term_deadline:
+                if proc.poll() is not None:
+                    return
+                time.sleep(0.1)
+            if proc.poll() is not None:
+                return
+            _signal_process_tree(proc, signal.SIGKILL)
+            self._publish_conv(
+                conv_id,
+                {
+                    "type": "interrupt_escalated",
+                    "id": slot.get("id"),
+                    "stage": "sigkill",
+                    "ssh_detected": ssh_detected,
+                    "message": "进程组仍未退出，已执行 SIGKILL 强制清场本地子进程树。",
+                },
+            )
+
+        esc_thread = threading.Thread(target=_escalate, name=f"ffa-int-{conv_id[:8]}", daemon=True)
+        esc_thread.start()
+        return {"interrupted": True, "ssh_detected": ssh_detected, "notice": notice}
 
     def shutdown(self, timeout: float = 5.0) -> None:
         with self._lock:
-            procs = list({id(p): p for p in [*self._active_procs.values(), *self._conv_procs.values()]}.values())
-            threads = list({id(t): t for t in [*self._active_threads.values(), *self._conv_threads.values()]}.values())
+            procs = list({id(p): p for p in self._conv_procs.values()}.values())
+            threads = list({id(t): t for t in self._conv_threads.values()}.values())
         for proc in procs:
             if proc.poll() is None:
-                try:
-                    proc.send_signal(signal.SIGINT)
-                except OSError:
-                    pass
+                _signal_process_tree(proc, signal.SIGINT)
         for th in threads:
             th.join(timeout=timeout)
+        for proc in procs:
+            if proc.poll() is None:
+                _signal_process_tree(proc, signal.SIGKILL)

@@ -332,11 +332,12 @@ class CrossHarnessSkillsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("developer_instructions=", c1_args)
         self.assertIn("Repo R1 safety rule.", c1_args)
         self.assertIn("cc-audit", c1_args)
-        self.assertNotIn("`grill-me` [global]", c1_args)  # already activated explicitly
+        self.assertIn("`grill-me` [global]", c1_args)  # D7: stable skills index preserves Codex KV-Cache
         self.assertNotIn("<ffa-skills-index>", calls[1]["prompt"])
         self.assertIn('<ffa-skill-activation name="grill-me"', calls[1]["prompt"])
         self.assertIn("Always ask one question at a time via ffa-question.", calls[1]["prompt"])
-        self.assertTrue(calls[1]["prompt"].endswith("/grill-me 设计跨引擎技能"))
+        self.assertIn("设计跨引擎技能", calls[1]["prompt"])
+        self.assertNotIn("\n/grill-me ", calls[1]["prompt"])  # Guardrail #6: native slash stripped
 
         # Call 2: Claude implicit index via --append-system-prompt
         self.assertIn("--append-system-prompt", calls[2]["args"])

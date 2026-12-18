@@ -166,5 +166,6 @@ class UiQuestionsTests(unittest.TestCase):
         self.assertIn("<ffa-ui-protocol>", calls[2]["prompt"])
 
         self.assertEqual(calls[3]["harness"], "codex")
-        self.assertIn("<ffa-ui-protocol>", calls[3]["prompt"])
-        self.assertIn("```ffa-question", calls[3]["prompt"])
+        c3_args = " ".join(calls[3]["args"])
+        self.assertIn("<ffa-ui-protocol>", c3_args)
+        self.assertIn("```ffa-question", c3_args)

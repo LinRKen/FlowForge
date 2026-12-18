@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -18,6 +20,38 @@ from flowforge.config import FlowForgeConfig, parse_duration_seconds
 from flowforge.ra_bridge import load_ra_config_data
 
 _TURN_ENV_LOCAL = threading.local()
+_LEADING_SLASH_RE = re.compile(r"^\s*/([A-Za-z0-9][A-Za-z0-9_.-]*)\s*(.*)$", re.DOTALL)
+
+
+def _extract_usage_input_tokens(usage: dict[str, Any] | None) -> int | None:
+    if not isinstance(usage, dict):
+        return None
+    for key in ("input_tokens", "prompt_tokens", "inputTokens", "total_input_tokens"):
+        val = usage.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return int(val)
+    return None
+
+
+def _strip_explicit_skill_slash(prompt: str, skill_names: set[str]) -> str:
+    """Prevent native Codex/Claude slash-command collisions when FF activates an explicit skill."""
+    m = _LEADING_SLASH_RE.match(prompt)
+    if not m:
+        return prompt
+    cmd_name = m.group(1).strip().lower()
+    if cmd_name not in skill_names:
+        return prompt
+    rest = (m.group(2) or "").strip()
+    if rest:
+        return f"[已激活 FlowForge 技能 /{cmd_name}] {rest}"
+    return f"[已激活 FlowForge 技能 /{cmd_name}] 请按照上述技能流程执行。"
+
+
+def _runtime_state_db_for_config(config: FlowForgeConfig):
+    from flowforge.events_db import RuntimeStateDB
+
+    db_path = config.runs_dir.expanduser().resolve().parent / "events.sqlite3"
+    return RuntimeStateDB(db_path)
 
 
 def get_current_turn_env() -> dict[str, str]:
@@ -85,6 +119,7 @@ def run_streaming_cli(
     config: FlowForgeConfig,
     line_handler: Callable[[str], None],
     get_state: Callable[[], dict[str, Any]],
+    command_wrapper: Callable[[list[str]], list[str]] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
     warn_after: str | None = None,
@@ -104,8 +139,9 @@ def run_streaming_cli(
     if env_overrides:
         env.update(env_overrides)
 
+    exec_cmd = list(command_wrapper(cmd)) if command_wrapper is not None else cmd
     proc = subprocess.Popen(
-        cmd,
+        exec_cmd,
         cwd=str(cwd),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -339,6 +375,11 @@ def run_harness_turn(
     warn_after: str | None = None,
     idle_timeout: str | float | None = None,
     skip_ui_protocol_header: bool = False,
+    extra_instructions: str | None = None,
+    add_dirs: list[str] | None = None,
+    no_server: bool = False,
+    command_wrapper: Callable[[list[str]], list[str]] | None = None,
+    state_db: Any | None = None,
     turn_meta: dict[str, Any] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_process: Callable[[subprocess.Popen[str] | None], None] | None = None,
@@ -352,18 +393,19 @@ def run_harness_turn(
     disable_agy_slash = False
     skills_index_text = ""
     rules_text = ""
+    ui_header_text = ""
+    explicit_skills: list[Any] = []
+    prompt_body = prompt
 
     if enable_skills:
-        from flowforge.rules import discover_rules, format_rules_text, wrap_rules_block
+        from flowforge.rules import discover_rules, format_rules_text
         from flowforge.skills import (
-            build_skill_activation_block,
             build_skills_index_text,
             discover_skills,
             get_disabled_skills,
             is_isolated_chat_workspace,
             match_explicit_skills,
             session_key_for_thread,
-            wrap_skills_index_block,
         )
 
         isolated_ws = is_isolated_chat_workspace(config, cwd, thread_entry)
@@ -380,8 +422,9 @@ def run_harness_turn(
             raw_msg = str(turn_meta.get("message") or "").strip()
             if raw_msg:
                 explicit_skills = match_explicit_skills(raw_msg, enabled_skills)
-        exclude_names = {s.name.lower() for s in explicit_skills}
-        skills_index_text = build_skills_index_text(enabled_skills, exclude_names=exclude_names)
+        # D7: NEVER exclude explicit skills from skills_index_text so developer_instructions /
+        # --append-system-prompt stays byte-identical across turns (preserves upstream KV-Cache).
+        skills_index_text = build_skills_index_text(enabled_skills)
 
         include_ws_rules = driver not in ("agy", "codex")
         active_rules = discover_rules(
@@ -396,36 +439,86 @@ def run_harness_turn(
         if enable_ui_questions and not skip_ui_protocol_header:
             from .ui_protocol import build_ffa_ui_header
 
-            ui_header, ui_dis_slash = build_ffa_ui_header(
+            ui_header_text, ui_dis_slash = build_ffa_ui_header(
                 prompt,
                 harness=driver,
                 skip_grill_me_builtin=True,
             )
-            prefix_blocks.append(ui_header)
             disable_agy_slash = disable_agy_slash or ui_dis_slash
 
-        if driver not in ("codex", "claude", "claude_code"):
-            if rules_text:
-                wrapped_rules = wrap_rules_block(rules_text)
-                if wrapped_rules:
-                    prefix_blocks.append(wrapped_rules)
-            if skills_index_text:
-                wrapped_idx = wrap_skills_index_block(skills_index_text)
-                if wrapped_idx:
-                    prefix_blocks.append(wrapped_idx)
-
-        for explicit_skill in explicit_skills:
-            prefix_blocks.append(build_skill_activation_block(explicit_skill))
+        if explicit_skills:
             disable_agy_slash = True
+            if driver in ("codex", "claude", "claude_code"):
+                prompt_body = _strip_explicit_skill_slash(
+                    prompt_body,
+                    {s.name.lower() for s in explicit_skills},
+                )
     elif enable_ui_questions and not skip_ui_protocol_header:
         from .ui_protocol import build_ffa_ui_header
 
-        ui_header, ui_dis_slash = build_ffa_ui_header(prompt, harness=driver)
-        prefix_blocks.append(ui_header)
+        ui_header_text, ui_dis_slash = build_ffa_ui_header(prompt, harness=driver)
         disable_agy_slash = ui_dis_slash
 
-    effective_prompt = "\n\n".join([*prefix_blocks, prompt]) if prefix_blocks else prompt
-    combined_sys_extras = "\n\n".join(part for part in (rules_text, skills_index_text) if part) or None
+    # D7: For harnesses without a separate system/developer instruction channel (AGY/Kimi/DSH),
+    # inject persistent instructions (UI protocol, rules, skills index, Build vault context) ONLY on
+    # first turn, hash change, or after compaction detection.
+    db_inst = state_db
+    if db_inst is None and driver not in ("codex", "claude", "claude_code"):
+        try:
+            db_inst = _runtime_state_db_for_config(config)
+        except Exception:
+            db_inst = None
+
+    inst_blocks_for_user_channel: list[str] = []
+    if ui_header_text:
+        inst_blocks_for_user_channel.append(ui_header_text)
+    if driver not in ("codex", "claude", "claude_code"):
+        from flowforge.rules import wrap_rules_block
+        from flowforge.skills import wrap_skills_index_block
+
+        if extra_instructions and extra_instructions.strip():
+            inst_blocks_for_user_channel.append(f"<ffa-build-context>\n{extra_instructions.strip()}\n</ffa-build-context>")
+        if rules_text:
+            wrapped_rules = wrap_rules_block(rules_text)
+            if wrapped_rules:
+                inst_blocks_for_user_channel.append(wrapped_rules)
+        if skills_index_text:
+            wrapped_idx = wrap_skills_index_block(skills_index_text)
+            if wrapped_idx:
+                inst_blocks_for_user_channel.append(wrapped_idx)
+
+        inst_payload = "\n\n".join(inst_blocks_for_user_channel)
+        inst_hash = hashlib.sha256(inst_payload.encode("utf-8")).hexdigest()[:24] if inst_payload else ""
+        inst_session_key = f"{driver}:{conversation_id}"
+        should_inject_once = True
+        if inst_payload and db_inst is not None:
+            prev_st = db_inst.get_instruction_state(inst_session_key)
+            if prev_st is not None and prev_st.get("instruction_hash") == inst_hash:
+                should_inject_once = False
+        if should_inject_once and inst_blocks_for_user_channel:
+            prefix_blocks.extend(inst_blocks_for_user_channel)
+    else:
+        inst_hash = ""
+        inst_session_key = f"{driver}:{conversation_id}"
+
+    if explicit_skills:
+        from flowforge.skills import build_skill_activation_block
+
+        for explicit_skill in explicit_skills:
+            prefix_blocks.append(build_skill_activation_block(explicit_skill))
+
+    effective_prompt = "\n\n".join([*prefix_blocks, prompt_body]) if prefix_blocks else prompt_body
+    sys_parts = [
+        part
+        for part in (
+            extra_instructions.strip() if isinstance(extra_instructions, str) and extra_instructions.strip() else None,
+            ui_header_text if (driver in ("codex", "claude", "claude_code") and ui_header_text) else None,
+            rules_text or None,
+            skills_index_text or None,
+        )
+        if part
+    ]
+    combined_sys_extras = "\n\n".join(sys_parts) or None
 
     from flowforge.plugins import UNSET, TurnHookContext, get_active_plugin_manager
 
@@ -491,6 +584,9 @@ def run_harness_turn(
                 effort=effort,
                 dangerously_skip_permissions=dangerously_skip_permissions,
                 disable_slash_commands=disable_agy_slash,
+                no_server=no_server,
+                add_dirs=add_dirs,
+                command_wrapper=command_wrapper,
                 print_timeout=print_timeout,
                 warn_after=warn_after,
                 idle_timeout=idle_timeout,
@@ -514,6 +610,7 @@ def run_harness_turn(
                 dangerously_skip_permissions=dangerously_skip_permissions,
                 allow_r1_fallback=not is_chat,
                 extra_developer_instructions=combined_sys_extras,
+                command_wrapper=command_wrapper,
                 print_timeout=print_timeout,
                 warn_after=warn_after,
                 idle_timeout=idle_timeout,
@@ -533,6 +630,8 @@ def run_harness_turn(
                 model=model,
                 dangerously_skip_permissions=dangerously_skip_permissions,
                 append_system_prompt=combined_sys_extras,
+                add_dirs=add_dirs,
+                command_wrapper=command_wrapper,
                 print_timeout=print_timeout,
                 warn_after=warn_after,
                 idle_timeout=idle_timeout,
@@ -577,8 +676,28 @@ def run_harness_turn(
             )
         raise ValueError(f"Unsupported harness driver {driver!r} for harness {harness!r}")
 
+    def _record_post_turn_instruction_state(res: AgyTurnResult) -> AgyTurnResult:
+        if db_inst is None or driver in ("codex", "claude", "claude_code"):
+            return res
+        final_cid = res.conversation_id or conversation_id
+        keys = {f"{driver}:{final_cid}", inst_session_key}
+        if res.outcome == "completed" and inst_hash:
+            for k in keys:
+                try:
+                    db_inst.record_instruction_delivered(k, harness=driver, instruction_hash=inst_hash)
+                except Exception:
+                    pass
+        in_tok = _extract_usage_input_tokens(res.usage)
+        if in_tok is not None:
+            for k in keys:
+                try:
+                    db_inst.record_turn_input_tokens(k, harness=driver, input_tokens=in_tok)
+                except Exception:
+                    pass
+        return res
+
     if plugin_mgr is None:
-        return _dispatch_driver(effective_prompt, conversation_id)
+        return _record_post_turn_instruction_state(_dispatch_driver(effective_prompt, conversation_id))
 
     call_conv_id: str | None = conversation_id
     call_prompt = effective_prompt
@@ -658,5 +777,5 @@ def run_harness_turn(
                 if after_act.force_ledger_replay:
                     force_replay = True
                 continue
-        return res
-    return _dispatch_driver(call_prompt, call_conv_id, force_ledger_replay=force_replay)
+        return _record_post_turn_instruction_state(res)
+    return _record_post_turn_instruction_state(_dispatch_driver(call_prompt, call_conv_id, force_ledger_replay=force_replay))

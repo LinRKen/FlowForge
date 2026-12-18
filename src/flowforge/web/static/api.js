@@ -25,24 +25,9 @@ export async function apiFetch(url, options = {}) {
   return data;
 }
 
-export function connectRunStream(runId, { onEvent, onError }) {
-  const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/stream`);
-  es.onmessage = (msg) => {
-    try {
-      const parsed = JSON.parse(msg.data);
-      onEvent(parsed);
-    } catch {
-      // ignore unparseable frame
-    }
-  };
-  es.onerror = (err) => {
-    if (onError) onError(err);
-  };
-  return () => es.close();
-}
-
-export function connectConversationStream(convId, { onEvent, onError }) {
-  const es = new EventSource(`/api/conversations/${encodeURIComponent(convId)}/stream`);
+export function connectConversationStream(convId, { onEvent, onError, fromSeq = 0 } = {}) {
+  const qs = Number(fromSeq) > 0 ? `?from_seq=${encodeURIComponent(String(Number(fromSeq)))}` : "";
+  const es = new EventSource(`/api/conversations/${encodeURIComponent(convId)}/stream${qs}`);
   es.onmessage = (msg) => {
     try {
       const parsed = JSON.parse(msg.data);

@@ -287,6 +287,85 @@ def _read_ledger_turns(ledger_file: Path) -> list[dict[str, Any]]:
     return turns
 
 
+def append_turn_outcome_to_ledger(
+    ledger_file: Path,
+    *,
+    origin_harness: str,
+    user_text: str,
+    assistant_text: str = "",
+    status: str = "interrupted",
+    error: str | None = None,
+    tool_summary: str = "",
+    tool_evidence: list[dict[str, Any]] | None = None,
+    turn_id: str | None = None,
+    token_usage: dict[str, Any] | None = None,
+    ts: str | None = None,
+) -> dict[str, Any]:
+    """Atomically append an interrupted or failed turn into CanonicalLedger without polluting assistant_text (D1)."""
+    from datetime import datetime, timezone
+    import fcntl
+    from uuid import uuid4
+
+    ledger_path = Path(ledger_file).expanduser().resolve()
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = ledger_path.parent / ".locks" / f"{ledger_path.stem}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        existing = _read_ledger_turns(ledger_path)
+        next_seq = (int(existing[-1].get("seq", 0)) if existing else 0) + 1
+        rec: dict[str, Any] = {
+            "seq": next_seq,
+            "turn_id": str(turn_id or uuid4()),
+            "origin_harness": str(origin_harness or "unknown"),
+            "ts": str(ts or datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            "user_text": str(user_text or "").strip(),
+            "assistant_text": str(assistant_text or "").strip(),
+            "status": str(status or "interrupted"),
+            "error": str(error).strip() if error else None,
+            "tool_summary": str(tool_summary or "").strip(),
+            "tool_evidence": list(tool_evidence or []),
+            "token_usage": dict(token_usage) if isinstance(token_usage, dict) else None,
+            "native_refs": {},
+        }
+        with open(ledger_path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        return rec
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def format_tool_evidence_lines(evidence: list[dict[str, Any]] | None) -> list[str]:
+    """Render structured D2 key evidence (changed files + command exit codes / error tails)."""
+    if not isinstance(evidence, list) or not evidence:
+        return []
+    lines: list[str] = []
+    for ev in evidence[:20]:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "")
+        if kind == "file_change":
+            path = str(ev.get("path") or "")
+            add_n = ev.get("added")
+            del_n = ev.get("deleted")
+            delta = f" (+{add_n}/-{del_n})" if (add_n is not None or del_n is not None) else ""
+            lines.append(f"  - 文件改动: {path}{delta}")
+        elif kind == "command":
+            cmd = str(ev.get("command") or "")[:160]
+            rc = ev.get("exit_code")
+            rc_str = f"exit={rc}" if rc is not None else str(ev.get("state") or "done")
+            tail = str(ev.get("error_tail") or "").strip()
+            line = f"  - 命令: `{cmd}` ({rc_str})"
+            if tail:
+                line += f" | 尾部输出: {tail[:300]}"
+            lines.append(line)
+    return lines
+
+
 def load_canonical_turns_as_ffa(ledger_file: Path, conversation_id: str) -> list[dict[str, Any]]:
     """Map Ra CanonicalLedger records into FFa ConversationTurn-compatible dicts for chat_workbench.js."""
     raw_turns = _read_ledger_turns(ledger_file)
@@ -297,11 +376,24 @@ def load_canonical_turns_as_ffa(ledger_file: Path, conversation_id: str) -> list
         ts = str(t.get("ts") or "")
         u_text = str(t.get("user_text") or "")
         a_text = str(t.get("assistant_text") or "")
+        turn_status = str(t.get("status") or "completed").strip().lower()
+        turn_error = str(t.get("error") or "").strip() or None
         tool_sum = str(t.get("tool_summary") or "").strip()
+        tool_evidence = t.get("tool_evidence") if isinstance(t.get("tool_evidence"), list) else []
         tool_calls = (
             [{"name": part.strip(), "summary": part.strip()} for part in tool_sum.split(";") if part.strip()]
             if tool_sum
             else []
+        )
+        ui_status = (
+            "INTERRUPTED"
+            if turn_status in ("interrupted", "interrupted_or_unknown")
+            else ("ERROR" if turn_status == "failed" else "DONE")
+        )
+        ui_outcome = (
+            "interrupted"
+            if turn_status in ("interrupted", "interrupted_or_unknown")
+            else ("failed" if turn_status == "failed" else "ok")
         )
         items.append(
             {
@@ -312,12 +404,16 @@ def load_canonical_turns_as_ffa(ledger_file: Path, conversation_id: str) -> list
                 "source": origin,
                 "origin_harness": origin,
                 "invocation_id": str(t.get("turn_id") or ""),
-                "invocation_outcome": "ok",
-                "status": "DONE",
+                "invocation_outcome": ui_outcome,
+                "status": ui_status,
+                "turn_status": turn_status,
+                "error": turn_error,
                 "started_at": ts,
                 "completed_at": ts,
                 "step_indices": [seq],
                 "tool_summary": tool_sum,
+                "tool_evidence": tool_evidence,
+                "token_usage": t.get("token_usage") if isinstance(t.get("token_usage"), dict) else None,
                 "inputs": [
                     {
                         "step_index": seq,
@@ -331,11 +427,11 @@ def load_canonical_turns_as_ffa(ledger_file: Path, conversation_id: str) -> list
                     {
                         "step_index": seq,
                         "step_type": "PLANNER_RESPONSE",
-                        "status": "DONE",
+                        "status": ui_status,
                         "text": a_text,
                         "model": origin,
                         "tool_calls": tool_calls,
-                        "error": None,
+                        "error": turn_error,
                         "created_at": ts,
                     }
                 ],
@@ -345,37 +441,59 @@ def load_canonical_turns_as_ffa(ledger_file: Path, conversation_id: str) -> list
 
 
 def build_pending_agy_prompt(ledger_file: Path, pending_from_seq: int, user_prompt: str) -> str:
-    """Prepend <synced-history-delta> for lazy AGY synchronization on the next real prompt."""
+    """Prepend <synced-history-delta> for lazy AGY synchronization with D1 status & D2 key evidence."""
     turns = [t for t in _read_ledger_turns(ledger_file) if int(t.get("seq", 0)) >= int(pending_from_seq)]
     if not turns:
         return user_prompt
 
-    # Compact window if oversized (> 30 turns or > 120k chars)
-    if len(turns) > 30 or sum(len(str(t.get("user_text", ""))) + len(str(t.get("assistant_text", ""))) for t in turns) > 120_000:
-        head = turns[:-10]
-        tail = turns[-10:]
-        bullets = [
-            f"- [seq {t.get('seq')}] U: {str(t.get('user_text', '')).replace(chr(10), ' ')[:120]} -> "
-            f"A: {str(t.get('assistant_text', '')).replace(chr(10), ' ')[:160]}"
-            for t in head
-        ]
-        summary_rec = {
-            "seq": f"{head[0].get('seq')}–{head[-1].get('seq')}",
-            "origin_harness": "summary",
-            "user_text": "（早期跨平台历史摘要）",
-            "assistant_text": "\n".join(bullets),
-            "tool_summary": "",
-        }
-        turns = [summary_rec, *tail]
+    # D3: High-cap verbatim first; when oversized, preserve Turn 1 + recent 12 turns verbatim
+    total_chars = sum(len(str(t.get("user_text", ""))) + len(str(t.get("assistant_text", ""))) for t in turns)
+    if len(turns) > 30 or total_chars > 120_000:
+        first_turn = turns[0]
+        keep_tail = 12
+        if len(turns) > keep_tail + 1:
+            middle = turns[1:-keep_tail]
+            tail = turns[-keep_tail:]
+            bullets = []
+            for t in middle:
+                st_tag = f" [{t.get('status')}]" if t.get("status") not in (None, "", "completed") else ""
+                bullets.append(
+                    f"- [seq {t.get('seq')}{st_tag}] U: {str(t.get('user_text', '')).replace(chr(10), ' ')[:140]} -> "
+                    f"A: {str(t.get('assistant_text', '')).replace(chr(10), ' ')[:180]}"
+                )
+            summary_rec = {
+                "seq": f"{middle[0].get('seq')}–{middle[-1].get('seq')}",
+                "origin_harness": "summary",
+                "status": "completed",
+                "user_text": f"（中段跨平台历史结构化摘要；如需原文细节可按需只读查阅账本 {ledger_file}）",
+                "assistant_text": "\n".join(bullets),
+                "tool_summary": "",
+                "tool_evidence": [],
+            }
+            turns = [first_turn, summary_rec, *tail]
 
     lines = ["<synced-history-delta>"]
     for t in turns:
-        lines.append(f"### Turn {t.get('seq')} ({t.get('origin_harness', 'unknown')})")
+        st = str(t.get("status") or "completed").strip().lower()
+        st_note = ""
+        if st in ("interrupted", "interrupted_or_unknown"):
+            st_note = " [状态: 未完成/已中断，仅供参考和收拾残局]"
+        elif st == "failed":
+            err_snip = str(t.get("error") or "").replace("\n", " ")[:180]
+            st_note = f" [状态: 执行失败{f'; 原因: {err_snip}' if err_snip else ''}]"
+        lines.append(f"### Turn {t.get('seq')} ({t.get('origin_harness', 'unknown')}){st_note}")
         lines.append(f"User: {str(t.get('user_text', '')).strip()}")
-        a_body = str(t.get('assistant_text', '')).strip()
-        tsum = str(t.get('tool_summary', '')).strip()
-        if tsum:
-            a_body = f"{a_body}\n[执行摘要: {tsum}]" if a_body else f"[执行摘要: {tsum}]"
+        a_body = str(t.get("assistant_text", "")).strip()
+        ev_lines = format_tool_evidence_lines(t.get("tool_evidence"))
+        if ev_lines:
+            ev_block = "[关键行动证据]\n" + "\n".join(ev_lines)
+            a_body = f"{a_body}\n{ev_block}" if a_body else ev_block
+        else:
+            tsum = str(t.get("tool_summary", "")).strip()
+            if tsum:
+                a_body = f"{a_body}\n[执行摘要: {tsum}]" if a_body else f"[执行摘要: {tsum}]"
+        if not a_body and st != "completed":
+            a_body = "(该轮在生成最终回复前被中断或失败)"
         lines.append(f"Assistant: {a_body}")
     lines.append("</synced-history-delta>")
     return "\n".join(lines) + "\n\n" + user_prompt

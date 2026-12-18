@@ -211,6 +211,8 @@ def run_claude_turn(
     model: str | None = None,
     dangerously_skip_permissions: bool = False,
     append_system_prompt: str | None = None,
+    add_dirs: list[str] | None = None,
+    command_wrapper: Callable[[list[str]], list[str]] | None = None,
     print_timeout: str | None = None,
     warn_after: str | None = None,
     idle_timeout: str | float | None = None,
@@ -244,6 +246,9 @@ def run_claude_turn(
         cmd.extend(["--model", eff_model])
     if isinstance(append_system_prompt, str) and append_system_prompt.strip():
         cmd.extend(["--append-system-prompt", append_system_prompt.strip()])
+    for extra_dir in add_dirs or []:
+        if extra_dir and str(extra_dir).strip():
+            cmd.extend(["--add-dir", str(extra_dir).strip()])
     cmd.append(prompt)
 
     state: dict[str, Any] = {"response_text": "", "error": None, "usage": None, "step_idx": 0}
@@ -262,6 +267,7 @@ def run_claude_turn(
         config=config,
         line_handler=_on_line,
         get_state=lambda: state,
+        command_wrapper=command_wrapper,
         on_event=on_event,
         on_process=on_process,
         warn_after=warn_after,

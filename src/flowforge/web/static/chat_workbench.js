@@ -1255,7 +1255,8 @@ export function createChatWorkbench(container, ctx) {
     selectedConvId: null,
     turns: [],
     localNotices: [],
-    projectPlanSnapshots: new Map(),
+    lastEventSeq: 0,
+    messageQueue: [],
     slashCommands: [],
     skills: [],
     skillsGlobalDir: "",
@@ -2106,37 +2107,95 @@ export function createChatWorkbench(container, ctx) {
     }
   }
 
-  async function checkCurrentThreadPlansMd({ notifyOnChange = false } = {}) {
-    const t = currentThread();
-    if (!t || !t.plans_md) return;
-    const convAtStart = state.selectedConvId;
-    const data = await apiFetch("/api/plans/projects").catch(() => null);
-    if (!data || !Array.isArray(data.items) || state.selectedConvId !== convAtStart) return;
-    const item = data.items.find((x) => x.plans_md === t.plans_md);
-    if (!item || !item.status) return;
-
-    const prev = state.projectPlanSnapshots.get(t.plans_md) || null;
-    state.projectPlanSnapshots.set(t.plans_md, item.status);
-    renderHeader();
-
-    if (notifyOnChange && prev && prev.sha256 && item.status.sha256 && prev.sha256 !== item.status.sha256) {
-      if (item.status.state === "ready") {
-        addNotice(
-          "检测到 PLANS.md 已更新（可自动同步至计划编排）",
-          `<div class="row" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
-            <span>阶段「<strong>${esc(item.status.phase || "")}</strong>」· 共 <strong>${esc(item.status.unit_count)}</strong> 个执行单元</span>
-            <button class="btn btn-sm btn-primary btn-open-plan-studio" data-open-plan="${esc(t.plans_md)}" type="button">在计划编排中打开</button>
-          </div>`,
-          "ok"
-        );
-      } else if (item.status.state === "error") {
-        addNotice(
-          "PLANS.md 已变更但存在格式错误",
-          `<div class="alert alert-err">${esc(item.status.error || "解析失败")}</div>`,
-          "err"
-        );
-      }
+  async function loadQueue(convId) {
+    if (!convId || state.draftChatMode || state.selectedRoomId) {
+      state.messageQueue = [];
+      renderQueueStrip();
+      return;
     }
+    try {
+      const data = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/queue`);
+      if (state.selectedConvId !== convId) return;
+      state.messageQueue = Array.isArray(data.items) ? data.items : [];
+      renderQueueStrip();
+    } catch {
+      // ignore queue fetch errors
+    }
+  }
+
+  function renderQueueStrip() {
+    const strip = container.querySelector("#composer-queue-strip");
+    if (!strip) return;
+    if (state.draftChatMode || state.selectedRoomId || !Array.isArray(state.messageQueue) || state.messageQueue.length === 0) {
+      strip.innerHTML = "";
+      strip.classList.add("hidden");
+      return;
+    }
+    strip.classList.remove("hidden");
+    const itemsHtml = state.messageQueue.map((item, idx) => {
+      const qid = item.id || item.queue_id;
+      return `
+      <div class="queue-item" data-queue-id="${esc(qid)}">
+        <span class="queue-idx">#${idx + 1}</span>
+        <span class="queue-text" title="${esc(item.prompt)}">${esc(item.prompt)}</span>
+        <div class="queue-actions">
+          <button class="btn btn-xs btn-ghost queue-edit-btn" data-queue-id="${esc(qid)}" type="button">编辑</button>
+          <button class="btn btn-xs btn-ghost queue-del-btn" data-queue-id="${esc(qid)}" type="button">移除</button>
+        </div>
+      </div>
+    `;
+    }).join("");
+    strip.innerHTML = `
+      <div class="queue-header">
+        <span class="queue-title">待发送队列（${state.messageQueue.length} 条，本轮正常完成后按序自动发出）</span>
+        <button id="wb-queue-clear" class="btn btn-xs btn-ghost" type="button">清空队列</button>
+      </div>
+      <div class="queue-list">${itemsHtml}</div>
+    `;
+    const convId = state.selectedConvId;
+    strip.querySelector("#wb-queue-clear")?.addEventListener("click", async () => {
+      if (!convId) return;
+      try {
+        await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/queue`, { method: "DELETE" });
+        state.messageQueue = [];
+        renderQueueStrip();
+      } catch (err) {
+        ctx.toast(err.message, "err");
+      }
+    });
+    strip.querySelectorAll(".queue-del-btn").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!convId) return;
+        const qid = btn.dataset.queueId;
+        try {
+          const res = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/queue/${encodeURIComponent(qid)}`, { method: "DELETE" });
+          state.messageQueue = Array.isArray(res.items) ? res.items : state.messageQueue.filter((x) => (x.id || x.queue_id) !== qid);
+          renderQueueStrip();
+        } catch (err) {
+          ctx.toast(err.message, "err");
+        }
+      };
+    });
+    strip.querySelectorAll(".queue-edit-btn").forEach((btn) => {
+      btn.onclick = async () => {
+        if (!convId) return;
+        const qid = btn.dataset.queueId;
+        const cur = state.messageQueue.find((x) => (x.id || x.queue_id) === qid);
+        if (!cur) return;
+        const nextText = window.prompt("编辑排队消息：", cur.prompt);
+        if (nextText == null || !nextText.trim()) return;
+        try {
+          const res = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/queue/${encodeURIComponent(qid)}`, {
+            method: "PATCH",
+            body: { prompt: nextText.trim() },
+          });
+          state.messageQueue = Array.isArray(res.items) ? res.items : state.messageQueue;
+          renderQueueStrip();
+        } catch (err) {
+          ctx.toast(err.message, "err");
+        }
+      };
+    });
   }
 
   async function loadDraftSkills() {
@@ -2512,15 +2571,25 @@ export function createChatWorkbench(container, ctx) {
     live.traceItems[idx] = next;
   }
 
-  function bindStream(convId) {
+  function bindStream(convId, { fromSeq = 0 } = {}) {
     closeStream();
     state.replayDone = false;
     state.activeSnapshotId = null;
 
     state.streamClose = connectConversationStream(convId, {
+      fromSeq,
       onEvent(ev) {
         if (state.selectedConvId !== convId) return;
+        if (typeof ev.seq === "number" && ev.seq > state.lastEventSeq) {
+          state.lastEventSeq = ev.seq;
+        }
         const type = ev.type;
+
+        if (type === "queue_updated") {
+          state.messageQueue = Array.isArray(ev.items) ? ev.items : [];
+          renderQueueStrip();
+          return;
+        }
 
         if (type === "monitor_wake") {
           ctx.toast("后台监控已触发，正在唤醒当前会话…", "ok");
@@ -2710,10 +2779,24 @@ export function createChatWorkbench(container, ctx) {
         }
 
         if (type === "interrupt_sent") {
+          const msg = ev.message || ev.notice || "已发送 SIGINT 软中断，等待进程退出...";
           if (state.liveTurn) {
-            state.liveTurn.statusText = "已发送 SIGINT 中断信号...";
+            state.liveTurn.statusText = msg;
             renderLiveTurn();
           }
+          if (ev.ssh_detected) {
+            addNotice("中断提醒（检测到 SSH 命令）", `<div class="alert alert-warn">${esc(msg)}</div>`, "warn");
+          }
+          return;
+        }
+
+        if (type === "interrupt_escalated") {
+          const sigLabel = ev.signal || ev.stage || "SIGTERM/SIGKILL";
+          if (state.liveTurn) {
+            state.liveTurn.statusText = ev.message || `中断已升级为 ${sigLabel} 强制终止进程组...`;
+            renderLiveTurn();
+          }
+          ctx.toast(ev.message || `子进程未响应 SIGINT，已升级发送 ${sigLabel}`, "warn");
           return;
         }
 
@@ -2779,9 +2862,10 @@ export function createChatWorkbench(container, ctx) {
                 renderLiveTurn();
               }
               if (nextConvId !== convId && state.selectedConvId === nextConvId) {
+                state.lastEventSeq = 0;
                 bindStream(nextConvId);
               }
-              checkCurrentThreadPlansMd({ notifyOnChange: true }).catch(() => {});
+              loadQueue(nextConvId).catch(() => {});
             }).catch(() => {});
           }
           return;
@@ -2856,6 +2940,9 @@ export function createChatWorkbench(container, ctx) {
     saveSelectedThread(matched);
     state.liveTurn = null;
     state.localNotices = [];
+    state.lastEventSeq = 0;
+    state.messageQueue = [];
+    renderQueueStrip();
     resetInputHistory();
     restoreDraftForThread(matched, convId);
     restoreAttachmentsForThread(matched, convId);
@@ -2863,7 +2950,7 @@ export function createChatWorkbench(container, ctx) {
     renderPreRewindBar();
     loadModels(matched.active_harness || "agy").catch(() => {});
     await loadTurnsAndSlash(convId);
-    checkCurrentThreadPlansMd({ notifyOnChange: false }).catch(() => {});
+    loadQueue(convId).catch(() => {});
     bindStream(convId);
   }
 
@@ -3009,16 +3096,6 @@ export function createChatWorkbench(container, ctx) {
       }
       await selectConversation(match.conversation_id);
       ctx.toast(`已切换到 ${match.name}`, "ok");
-      return true;
-    }
-
-    if (cmd === "/plan-import") {
-      const t = currentThread();
-      if (!t || !t.plans_md) {
-        ctx.toast("当前线程没有关联 PLANS.md", "err");
-        return true;
-      }
-      ctx.openPlansMdInStudio(t.plans_md);
       return true;
     }
 
@@ -3291,7 +3368,7 @@ export function createChatWorkbench(container, ctx) {
 
     if (raw.trim().startsWith("/") && !hasImages) {
       const firstTok = raw.trim().split(/\s+/)[0];
-      const wbSet = new Set(["/help", "/reload", "/mode", "/model", "/compact", "/switch", "/harness", "/plan-import", "/tui"]);
+      const wbSet = new Set(["/help", "/reload", "/mode", "/model", "/compact", "/switch", "/harness", "/tui"]);
       if (wbSet.has(firstTok)) {
         if (state.draftChatMode) {
           ctx.toast("请先发送首条消息或从左侧选择线程后再使用该命令", "err");
@@ -3330,11 +3407,6 @@ export function createChatWorkbench(container, ctx) {
     const t = currentThread();
     if (!convId) return;
 
-    if (effectiveRuntime().active) {
-      ctx.toast("当前会话正在执行中，请等待完成或先点击「停止 (SIGINT)」", "err");
-      return;
-    }
-
     let finalPrompt = raw;
     if (hasImages) {
       const baseText = raw.trim() ? raw.replace(/\s+$/, "") : "请查看附图。";
@@ -3361,6 +3433,37 @@ export function createChatWorkbench(container, ctx) {
       images: hasImages ? state.pendingAttachments.map((att) => att.path) : [],
     };
     if (t && t.cwd) body.cwd = t.cwd;
+
+    if (effectiveRuntime().active) {
+      try {
+        const qRes = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/queue`, {
+          method: "POST",
+          body,
+        });
+        state.messageQueue = Array.isArray(qRes.items) ? qRes.items : state.messageQueue;
+        renderQueueStrip();
+        if (!isOverride) {
+          state.draft = "";
+          state.pendingAttachments = [];
+          state.paletteOpen = false;
+          state.palettePrefix = "";
+          saveDraftForCurrent();
+          saveAttachmentsForCurrent();
+          renderAttachmentsBar();
+          const ta = container.querySelector("#chat-input");
+          if (ta) {
+            ta.value = "";
+            autoResizeComposer();
+          }
+          renderSlashPalette();
+          renderComposerControls();
+        }
+        ctx.toast(`已加入待发送队列（当前 ${state.messageQueue.length} 条）`, "ok");
+      } catch (err) {
+        ctx.toast(`加入队列失败：${err.message}`, "err");
+      }
+      return;
+    }
 
     try {
       const res = await apiFetch(`/api/conversations/${encodeURIComponent(convId)}/chat`, {
@@ -3585,6 +3688,7 @@ export function createChatWorkbench(container, ctx) {
           <div class="ag-composer-wrap">
             <div id="wb-pending-question-dock" class="ffa-q-dock hidden"></div>
             <div id="slash-palette" class="slash-palette hidden"></div>
+            <div id="composer-queue-strip" class="composer-queue-strip hidden"></div>
             <div id="composer-busy-banner" class="alert alert-warn hidden" style="margin-bottom:8px;"></div>
             <div class="ag-composer-shell">
               <div class="ag-composer-halo" aria-hidden="true"><div class="ag-glow-rotor"></div></div>
@@ -4371,14 +4475,6 @@ export function createChatWorkbench(container, ctx) {
         openImageLightbox(zoomImg);
         return;
       }
-      const openPlanBtn = e.target.closest(".btn-open-plan-studio");
-      if (openPlanBtn) {
-        const mdPath = openPlanBtn.dataset.openPlan;
-        if (mdPath) {
-          ctx.openPlansMdInStudio(mdPath);
-        }
-        return;
-      }
       const rewindBtn = e.target.closest(".rewind-turn-btn");
       if (rewindBtn) {
         const idx = Number(rewindBtn.dataset.turnIdx);
@@ -5104,16 +5200,8 @@ export function createChatWorkbench(container, ctx) {
     const rt = effectiveRuntime();
     let rtPill = "";
     if (rt.active) {
-      const label = rt.kind === "plan_run"
-        ? `计划执行中${rt.unit_id != null ? ` #${rt.unit_id}` : ""}`
-        : `执行中`;
-      rtPill = `<span class="badge badge-running"><span class="status-dot busy" style="margin-right:5px;"></span>${esc(label)}</span>`;
+      rtPill = `<span class="badge badge-running"><span class="status-dot busy" style="margin-right:5px;"></span>执行中</span>`;
     }
-
-    const snap = t.plans_md ? state.projectPlanSnapshots.get(t.plans_md) : null;
-    const planBtnLabel = snap && snap.state === "ready"
-      ? `PLANS.md (${snap.unit_count})`
-      : "PLANS.md";
 
     const curH = t.active_harness || "agy";
     const lazyNote = curH === "agy" && t.pending_delta_from_seq != null
@@ -5134,8 +5222,6 @@ export function createChatWorkbench(container, ctx) {
         ${rtPill}
       </div>
       <div class="row" style="gap:6px; flex-wrap:wrap;">
-        ${rt.active && rt.kind === "plan_run" && rt.id ? `<button id="wb-jump-run" class="btn btn-sm btn-primary" type="button">查看控制台</button>` : ""}
-        ${t.plans_md ? `<button id="wb-import-plans" class="btn btn-sm" type="button">${esc(planBtnLabel)}</button>` : ""}
         ${isChat ? `
           <button id="wb-chat-pin" class="btn btn-sm btn-ghost" type="button">${t.pinned ? "取消置顶" : "置顶"}</button>
           <button id="wb-chat-rename" class="btn btn-sm btn-ghost" type="button">重命名</button>
@@ -5160,10 +5246,6 @@ export function createChatWorkbench(container, ctx) {
     hdr.__lastHtml = nextThreadHdrHtml;
 
     bindToggleSidebar();
-    const jumpBtn = hdr.querySelector("#wb-jump-run");
-    if (jumpBtn) jumpBtn.onclick = () => ctx.openRunInMonitor(effectiveRuntime().id || rt.id);
-    const impBtn = hdr.querySelector("#wb-import-plans");
-    if (impBtn) impBtn.onclick = () => ctx.openPlansMdInStudio(currentThread()?.plans_md || t.plans_md);
     hdr.querySelector("#wb-chat-pin")?.addEventListener("click", () => togglePinChat(currentThread() || t).catch((e) => ctx.toast(e.message, "err")));
     hdr.querySelector("#wb-chat-rename")?.addEventListener("click", () => renameChat(currentThread() || t).catch((e) => ctx.toast(e.message, "err")));
     hdr.querySelector("#wb-chat-archive")?.addEventListener("click", () => toggleArchiveChat(currentThread() || t).catch((e) => ctx.toast(e.message, "err")));
@@ -5423,6 +5505,10 @@ export function createChatWorkbench(container, ctx) {
           }
         }
 
+        if (turn.error && !errParts.includes(turn.error)) {
+          errParts.push(turn.error);
+        }
+
         const trace = turn.trace && typeof turn.trace === "object" ? turn.trace : null;
         const hasTrace = Boolean(trace && ((trace.steps && trace.steps.length) || (trace.checklist && trace.checklist.length)));
         const durSec = trace?.duration_seconds ?? computeTurnDurationSeconds(turn);
@@ -5516,7 +5602,7 @@ export function createChatWorkbench(container, ctx) {
                 ? `<div class="ag-assistant-msg md-content">${renderMarkdown(st.extractedQ.cleanedText)}</div>`
                 : "";
               const errHtml = st.errParts.length
-                ? `<div class="alert alert-err" style="margin-top:8px;">${esc(st.errParts.join("; "))}</div>`
+                ? `<div class="turn-error-box alert alert-err" style="margin-top:8px;">${esc(st.errParts.join("; "))}</div>`
                 : "";
 
               let cardsHtml = "";
@@ -5585,9 +5671,15 @@ export function createChatWorkbench(container, ctx) {
           );
           let footerHtml = "";
           if (!groupHasPendingDock && !isWaitingLiveContinuation) {
-            const statusPill = lastStage.turn.status && lastStage.turn.status !== "DONE"
-              ? `<span class="badge ${lastStage.turn.status === "ERROR" || lastStage.turn.status === "CANCELED" ? "badge-failed" : "badge-pending"}">${esc(lastStage.turn.status)}</span>`
-              : "";
+            const tsNorm = String(lastStage.turn.turn_status || "").toLowerCase();
+            let statusPill = "";
+            if (tsNorm === "interrupted" || lastStage.turn.status === "CANCELED") {
+              statusPill = `<span class="badge badge-interrupted">已中断</span>`;
+            } else if (tsNorm === "failed" || tsNorm === "timed_out" || lastStage.turn.status === "ERROR") {
+              statusPill = `<span class="badge badge-failed">${tsNorm === "timed_out" ? "超时" : "失败"}</span>`;
+            } else if (lastStage.turn.status && lastStage.turn.status !== "DONE") {
+              statusPill = `<span class="badge badge-pending">${esc(lastStage.turn.status)}</span>`;
+            }
             const copyBtnHtml = lastStage.responseParts.length
               ? `<button class="ag-footer-btn copy-reply-btn" data-turn-idx="${lastStage.tIdx}" type="button" title="复制回复">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -6254,8 +6346,8 @@ export function createChatWorkbench(container, ctx) {
           <span>跳过权限</span>
         </label>
         <button id="wb-help-btn" class="btn btn-sm btn-ghost" type="button" title="查看命令与技能">/help</button>
-        ${isBusy ? `<button id="wb-stop-btn" class="ag-stop-btn" type="button" title="发送 SIGINT 中断当前执行"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>停止</button>` : ""}
-        <button id="wb-send-btn" class="ag-send-btn" type="button" title="发送消息 (Enter)" aria-label="发送消息" ${(!state.selectedConvId && !state.draftChatMode) || isBusy || state.uploadingImages || state.switching ? "disabled" : ""}>
+        ${isBusy ? `<button id="wb-stop-btn" class="ag-stop-btn" type="button" title="发送 SIGINT 中断当前执行（4.5s 未退自动升级 SIGTERM/SIGKILL）"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>停止</button>` : ""}
+        <button id="wb-send-btn" class="ag-send-btn" type="button" title="${isBusy ? "加入待发送队列 (Enter)" : "发送消息 (Enter)"}" aria-label="${isBusy ? "加入待发送队列" : "发送消息"}" ${(!state.selectedConvId && !state.draftChatMode) || state.uploadingImages || state.switching ? "disabled" : ""}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
         </button>
       </div>
@@ -6504,7 +6596,8 @@ export function createChatWorkbench(container, ctx) {
             method: "POST",
             body: {},
           });
-          ctx.toast(res.signal_sent ? "已发送 SIGINT 中断当前执行" : "当前无活动子进程可中断", res.signal_sent ? "ok" : "err");
+          const msg = res.notice || (res.signal_sent ? "已发送 SIGINT 中断当前执行" : "当前无活动子进程可中断");
+          ctx.toast(msg, res.signal_sent ? (res.ssh_detected ? "warn" : "ok") : "err");
         } catch (err) {
           ctx.toast(err.message, "err");
         }

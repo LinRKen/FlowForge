@@ -225,36 +225,15 @@ class WebWorkbenchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cmp_data["ok"])
         self.assertIn("Compacted conversation conv-wb-1", cmp_data["stdout"])
 
-    async def test_live_plan_run_mirrors_to_conversation_stream_and_mutex_blocks_chat(self) -> None:
-        plan_raw = {
-            "units": [
-                {
-                    "id": 1,
-                    "scope": "feat(wb)",
-                    "source_branch": None,
-                    "target_branch": None,
-                    "caption": "mirror check",
-                    "prompt": "SLOW_INT mirrored unit",
-                    "script": None,
-                    "note": None,
-                }
-            ]
-        }
-        await self.client.post("/api/plans/save", json={"name": "mirror.json", "raw": plan_raw})
-
+    async def test_chat_mutex_blocks_concurrent_chat_and_allows_interrupt(self) -> None:
         async with self.client.get("/api/conversations/conv-wb-1/stream") as sse_resp:
             start_resp = await self.client.post(
-                "/api/runs/start",
-                json={
-                    "plan_name": "mirror.json",
-                    "project_root": str(self.proj),
-                    "conversation_id": "conv-wb-1",
-                    "run_id": "run-mirror-1",
-                },
+                "/api/conversations/conv-wb-1/chat",
+                json={"prompt": "SLOW_INT active turn"},
             )
             self.assertEqual(start_resp.status, 200)
 
-            # While plan run is active, chat & compact MUST return 409 conflict
+            # While chat turn is active, second direct chat & compact MUST return 409 conflict
             r_chat_busy = await self.client.post(
                 "/api/conversations/conv-wb-1/chat",
                 json={"prompt": "should conflict"},
@@ -264,7 +243,6 @@ class WebWorkbenchTests(unittest.IsolatedAsyncioTestCase):
             r_cmp_busy = await self.client.post("/api/conversations/conv-wb-1/compact", json={})
             self.assertEqual(r_cmp_busy.status, 409)
 
-            # Wait briefly for unit_start & subprocess spawn, then interrupt via conversation endpoint
             events = []
             interrupted_sent = False
             while len(events) < 30:
@@ -283,12 +261,9 @@ class WebWorkbenchTests(unittest.IsolatedAsyncioTestCase):
                     if ev.get("type") == "worker_done":
                         break
 
-        unit_starts = [e for e in events if e.get("type") == "unit_start"]
-        self.assertTrue(unit_starts)
-        self.assertEqual(unit_starts[0].get("prompt"), "SLOW_INT mirrored unit")
         self.assertTrue(any(e.get("type") == "interrupt_sent" for e in events))
         self.assertTrue(
-            any(e.get("type") == "unit_end" and e.get("outcome") == "interrupted_or_unknown" for e in events)
+            any(e.get("type") == "chat_end" and e.get("outcome") != "completed" for e in events)
         )
 
     async def test_image_upload_and_media_allowlist(self) -> None:

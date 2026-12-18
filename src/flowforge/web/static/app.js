@@ -1,7 +1,5 @@
-import { apiFetch, esc } from "./api.js?v=76";
-import { createChatWorkbench } from "./chat_workbench.js?v=76";
-import { createPlanStudio } from "./plan_studio.js?v=76";
-import { createRunMonitor } from "./run_monitor.js?v=76";
+import { apiFetch, esc } from "./api.js?v=77";
+import { createChatWorkbench } from "./chat_workbench.js?v=77";
 
 const THEME_KEY = "ffa.theme";
 const ACTIVE_VIEW_KEY = "ffa.active_view_v1";
@@ -13,7 +11,7 @@ const DEFAULT_GLOW_PREFS = Object.freeze({
   spinSec: 2.8,
   breatheSec: 2.2,
 });
-const VALID_VIEWS = new Set(["chat", "studio", "monitor"]);
+const VALID_VIEWS = new Set(["chat"]);
 
 function clampGlowNum(val, min, max, fallback) {
   const n = Number(val);
@@ -96,7 +94,7 @@ function applyTheme(theme) {
   }
   const favicon = document.getElementById("app-favicon");
   if (favicon) {
-    favicon.setAttribute("href", next === "dark" ? "/static/favicon-dark.svg?v=76" : "/static/favicon-light.svg?v=76");
+    favicon.setAttribute("href", next === "dark" ? "/static/favicon-dark.svg?v=77" : "/static/favicon-light.svg?v=77");
   }
   if (typeof window !== "undefined" && window.ffaDesktop?.setTheme) {
     window.ffaDesktop.setTheme(next).catch(() => {});
@@ -146,8 +144,7 @@ function buildEnvInfoHtml(meta) {
   return `<div class="stack" style="gap:10px;">
     <div class="meta-kv-grid">
       <div class="meta-kv"><span class="muted">仓库根目录</span><code class="mono">${esc(meta.repository_root || "")}</code></div>
-      <div class="meta-kv"><span class="muted">计划目录</span><code class="mono">${esc(meta.plans_dir || "")}</code></div>
-      <div class="meta-kv"><span class="muted">Runs 目录</span><code class="mono">${esc(meta.runs_dir || "")}</code></div>
+      <div class="meta-kv"><span class="muted">状态数据库</span><code class="mono">${esc(meta.state_db_path || "")}</code></div>
       <div class="meta-kv"><span class="muted">协议日志</span><code class="mono">${esc(meta.protocol_log_dir || "")}</code></div>
       <div class="meta-kv"><span class="muted">项目线程表</span><code class="mono">${esc(meta.threads_file || "未配置")}</code></div>
       <div class="meta-kv"><span class="muted">可用引擎</span><code class="mono">${esc(harnesses)}</code></div>
@@ -222,6 +219,7 @@ async function bootstrap() {
       <div class="settings-tabs" role="tablist">
         ${desktop ? `<button class="settings-tab-btn ${activeTab === "desktop" ? "active" : ""}" data-settings-tab="desktop" type="button" role="tab">桌面端与后端</button>` : ""}
         <button class="settings-tab-btn ${activeTab === "appearance" ? "active" : ""}" data-settings-tab="appearance" type="button" role="tab">外观与通用</button>
+        <button class="settings-tab-btn ${activeTab === "context" ? "active" : ""}" data-settings-tab="context" type="button" role="tab">上下文上限</button>
         <button class="settings-tab-btn ${activeTab === "env" ? "active" : ""}" data-settings-tab="env" type="button" role="tab">运行环境</button>
       </div>
     `;
@@ -377,13 +375,60 @@ async function bootstrap() {
       </div>
     `;
 
+    const ctxLimitsResp = await apiFetch("/api/context-limits").catch(() => ({ items: [] }));
+    const ctxLimitItems = Array.isArray(ctxLimitsResp?.items) ? ctxLimitsResp.items : [];
+    const renderCtxLimitRows = (items) => {
+      if (!items.length) {
+        return `<div class="muted" style="font-size:12px;">尚未配置自定义上下文软上限（默认：agy 120k / codex 100k / claude 120k / kimi 96k / deepseek 64k）</div>`;
+      }
+      return items.map((it) => {
+        const mVal = it.model || it.model_pattern || "*";
+        return `
+        <div class="desktop-settings-row ctx-limit-row">
+          <span class="mono" style="font-size:12px;">${esc(it.harness)} / ${esc(mVal)}</span>
+          <div class="row" style="gap:8px; align-items:center;">
+            <span class="badge">${esc(Math.round(Number(it.soft_limit_tokens || 0) / 1000))}k tokens</span>
+            <button class="btn btn-sm btn-ghost ctx-limit-del" data-harness="${esc(it.harness)}" data-model="${esc(mVal)}" type="button">删除</button>
+          </div>
+        </div>
+      `;
+      }).join("");
+    };
+
+    const contextPaneHtml = `
+      <div class="settings-pane ${activeTab === "context" ? "" : "hidden"}" data-settings-pane="context">
+        <div class="stack" style="gap:12px;">
+          <div class="desktop-settings-section">
+            <h3>自定义模型上下文软上限（D3）</h3>
+            <p class="muted" style="font-size:12px; margin:0 0 8px;">当切换引擎或单轮历史估算 token 超过软上限时，FlowForge 自动保留第 1 轮与最近关键轮次原文，中间段生成结构化摘要，避免上下文溢出与缓存失效。</p>
+            <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:10px;">
+              <select id="ctx-limit-harness" class="input" style="width:auto;">
+                <option value="*">全部引擎 (*)</option>
+                <option value="agy">agy</option>
+                <option value="codex">codex</option>
+                <option value="claude">claude</option>
+                <option value="kimi">kimi</option>
+                <option value="deepseek">deepseek</option>
+              </select>
+              <input id="ctx-limit-model" class="input mono" type="text" style="flex:1; min-width:140px;" placeholder="模型名或通配符，如 * 或 gpt-*" value="*" />
+              <input id="ctx-limit-tokens" class="input mono" type="number" min="4000" step="4000" style="width:120px;" value="120000" placeholder="tokens" />
+              <button id="ctx-limit-save" class="btn btn-sm btn-primary" type="button">保存规则</button>
+            </div>
+            <div id="ctx-limit-list" class="stack" style="gap:6px;">
+              ${renderCtxLimitRows(ctxLimitItems)}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
     const envPaneHtml = `
       <div class="settings-pane ${activeTab === "env" ? "" : "hidden"}" data-settings-pane="env">
         ${buildEnvInfoHtml(ctx?.meta)}
       </div>
     `;
 
-    openModal("FlowForge 设置", `${tabsHtml}${desktopPaneHtml}${appearancePaneHtml}${envPaneHtml}`);
+    openModal("FlowForge 设置", `${tabsHtml}${desktopPaneHtml}${appearancePaneHtml}${contextPaneHtml}${envPaneHtml}`);
 
     const body = document.getElementById("modal-body");
     if (!body) return;
@@ -461,6 +506,51 @@ async function bootstrap() {
     }
     if (elGlowReset) {
       elGlowReset.onclick = () => syncGlowControls({ ...DEFAULT_GLOW_PREFS });
+    }
+
+    const bindCtxLimitDelete = () => {
+      body.querySelectorAll(".ctx-limit-del").forEach((delBtn) => {
+        delBtn.onclick = async () => {
+          const h = delBtn.dataset.harness || "*";
+          const m = delBtn.dataset.model || "*";
+          try {
+            const res = await apiFetch(`/api/context-limits?harness=${encodeURIComponent(h)}&model_pattern=${encodeURIComponent(m)}`, {
+              method: "DELETE",
+            });
+            const listEl = document.getElementById("ctx-limit-list");
+            if (listEl) listEl.innerHTML = renderCtxLimitRows(res.items || []);
+            bindCtxLimitDelete();
+            toast("已删除上下文上限规则", "ok");
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        };
+      });
+    };
+    bindCtxLimitDelete();
+    const ctxSaveBtn = document.getElementById("ctx-limit-save");
+    if (ctxSaveBtn) {
+      ctxSaveBtn.onclick = async () => {
+        const harness = document.getElementById("ctx-limit-harness")?.value || "*";
+        const model_pattern = (document.getElementById("ctx-limit-model")?.value || "*").trim() || "*";
+        const soft_limit_tokens = Number(document.getElementById("ctx-limit-tokens")?.value || 0);
+        if (!Number.isFinite(soft_limit_tokens) || soft_limit_tokens < 4000) {
+          toast("软上限需至少 4000 tokens", "err");
+          return;
+        }
+        try {
+          const res = await apiFetch("/api/context-limits", {
+            method: "PUT",
+            body: { harness, model_pattern, soft_limit_tokens },
+          });
+          const listEl = document.getElementById("ctx-limit-list");
+          if (listEl) listEl.innerHTML = renderCtxLimitRows(res.items || []);
+          bindCtxLimitDelete();
+          toast(`已保存 ${harness}/${model_pattern} 软上限`, "ok");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
     }
 
     if (desktop) {
@@ -569,12 +659,7 @@ async function bootstrap() {
   }
 
   const chatEl = document.getElementById("view-chat");
-  const studioEl = document.getElementById("view-studio");
-  const monitorEl = document.getElementById("view-monitor");
-
   const chat = createChatWorkbench(chatEl, ctx);
-  const studio = createPlanStudio(studioEl, ctx);
-  const monitor = createRunMonitor(monitorEl, ctx);
 
   function switchView(name) {
     const viewName = VALID_VIEWS.has(name) ? name : "chat";
@@ -588,33 +673,13 @@ async function bootstrap() {
       b.classList.toggle("active", b.dataset.view === viewName);
     });
     chatEl.classList.toggle("active", viewName === "chat");
-    studioEl.classList.toggle("active", viewName === "studio");
-    monitorEl.classList.toggle("active", viewName === "monitor");
     syncCornerSettingsVisibility();
     if (viewName === "chat") {
       chat.onActivate();
     } else {
       chat.onDeactivate();
     }
-    if (viewName === "studio") {
-      studio.onActivate();
-    } else {
-      studio.onDeactivate();
-    }
-    if (viewName === "monitor") {
-      monitor.onActivate?.();
-    }
   }
-
-  ctx.openRunInMonitor = async (runId) => {
-    switchView("monitor");
-    await monitor.openRun(runId);
-  };
-
-  ctx.openPlansMdInStudio = async (plansMdPath) => {
-    switchView("studio");
-    await studio.openProjectPlan(plansMdPath);
-  };
 
   ctx.openConversationInChat = async (convId) => {
     switchView("chat");
@@ -624,14 +689,8 @@ async function bootstrap() {
   document.getElementById("tab-chat").onclick = () => {
     switchView("chat");
   };
-  document.getElementById("tab-studio").onclick = () => {
-    switchView("studio");
-  };
-  document.getElementById("tab-monitor").onclick = () => {
-    switchView("monitor");
-  };
 
-  await Promise.all([chat.init(), studio.init(), monitor.init()]);
+  await chat.init();
 
   if (isDesktop) {
     document.documentElement.classList.add("is-desktop-app");
@@ -699,7 +758,6 @@ async function bootstrap() {
           closeModal,
           refreshViews: () => {
             chat.onActivate();
-            studio.refresh().catch(() => {});
           },
         });
       } catch (err) {
@@ -735,7 +793,6 @@ async function bootstrap() {
       currentBootId = rt.boot_id;
       toast("检测到后端服务已热重启，数据已同步", "ok");
       chat.onActivate();
-      studio.refresh().catch(() => {});
     } else if (rt.boot_id && !currentBootId) {
       currentBootId = rt.boot_id;
     }

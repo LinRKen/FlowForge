@@ -180,6 +180,8 @@ class TurnTraceCollector:
         self.focus: str | None = None
         self.steps: list[dict[str, Any]] = []
         self._step_pos: dict[str, int] = {}
+        self.raw_events: list[dict[str, Any]] = []
+        self._ssh_seen: bool = False
 
     def _upsert_step(self, key: str, payload: dict[str, Any]) -> None:
         pos = self._step_pos.get(key)
@@ -202,6 +204,7 @@ class TurnTraceCollector:
         """Ingest one inner runner event (`{\"event\": \"step_update\", ...}`)."""
         if not isinstance(ev, dict):
             return
+        self.raw_events.append(ev)
         if ev.get("event") != "step_update":
             return
         su = ev.get("step_update")
@@ -300,6 +303,11 @@ class TurnTraceCollector:
             key = f"tool:{raw_idx if raw_idx is not None else len(self.steps)}"
             dur_val = su.get("duration_seconds")
             dur = round(float(dur_val), 2) if isinstance(dur_val, (int, float)) else None
+            compacted = compact_tool_params(tname, raw_params)
+            for ck in ("CommandLine", "command"):
+                cv = compacted.get(ck)
+                if isinstance(cv, str) and re.search(r"\b(?:ssh|scp|rsync)\b", cv, re.IGNORECASE):
+                    self._ssh_seen = True
             self._upsert_step(
                 key,
                 {
@@ -308,9 +316,65 @@ class TurnTraceCollector:
                     "tool_name": tname,
                     "state": str(su.get("state") or "ACTIVE"),
                     "duration_seconds": dur,
-                    "params": compact_tool_params(tname, raw_params),
+                    "params": compacted,
+                    "error": str(tool_info.get("error") or su.get("error") or "").strip()[:500] or None,
+                    "exit_code": tool_info.get("exit_code") if tool_info.get("exit_code") is not None else su.get("exit_code"),
                 },
             )
+
+    def contains_ssh(self) -> bool:
+        return bool(self._ssh_seen)
+
+    def extract_tool_evidence(self) -> list[dict[str, Any]]:
+        """Extract compact D2 structured evidence: changed files (+a/-d) and commands (exit/error tail)."""
+        out: list[dict[str, Any]] = []
+        seen_files: dict[str, dict[str, Any]] = {}
+        for step in self.steps:
+            if step.get("kind") != "tool":
+                continue
+            tname = str(step.get("tool_name") or "").lower()
+            params = step.get("params") if isinstance(step.get("params"), dict) else {}
+            if tname in ("edit_file", "write_file", "edit", "multiedit", "write", "replace_file_content", "multi_replace_file_content"):
+                fpath = str(params.get("Path") or params.get("TargetFile") or params.get("file_path") or params.get("path") or "").strip()
+                if fpath:
+                    entry = seen_files.get(fpath)
+                    add_n = int(params.get("DiffAdd") or 0)
+                    del_n = int(params.get("DiffDel") or 0)
+                    if entry is None:
+                        entry = {"kind": "file_change", "path": fpath, "added": add_n, "deleted": del_n}
+                        seen_files[fpath] = entry
+                        out.append(entry)
+                    else:
+                        entry["added"] += add_n
+                        entry["deleted"] += del_n
+            elif tname in ("run_command", "bash", "command_execution", "local_shell_call"):
+                cmd = str(params.get("CommandLine") or params.get("command") or "").strip()
+                if cmd:
+                    out.append(
+                        {
+                            "kind": "command",
+                            "command": cmd[:200],
+                            "state": str(step.get("state") or "DONE"),
+                            "exit_code": step.get("exit_code"),
+                            "error_tail": str(step.get("error") or "").strip()[:400] or None,
+                        }
+                    )
+        return out
+
+    def summarize_tools(self) -> str:
+        parts: list[str] = []
+        for step in self.steps:
+            if step.get("kind") != "tool":
+                continue
+            tname = str(step.get("tool_name") or "tool")
+            params = step.get("params") if isinstance(step.get("params"), dict) else {}
+            target = params.get("Path") or params.get("CommandLine") or params.get("Query") or ""
+            label = f"{tname}:{str(target)[:48]}" if target else tname
+            if label not in parts:
+                parts.append(label)
+            if len(parts) >= 8:
+                break
+        return "; ".join(parts)
 
     def build_record(
         self,
@@ -344,7 +408,7 @@ class TurnTraceCollector:
                 eff_dur = wall_dur
 
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "trace_id": self.trace_id,
             "thread_name": self.thread_name,
             "conversation_id": self.conversation_id,
@@ -359,7 +423,46 @@ class TurnTraceCollector:
             "focus": self.focus,
             "checklist": list(self.checklist),
             "steps": final_steps,
+            "tool_evidence": self.extract_tool_evidence(),
+            "ssh_detected": self.contains_ssh(),
+            "has_raw_archive": bool(self.raw_events),
         }
+
+
+def append_raw_trace_archive(traces_dir: Path, trace_id: str, raw_events: list[dict[str, Any]]) -> Path | None:
+    """Persist full unclipped sidecar trace archive for D2 zero-loss forensic inspection."""
+    if not raw_events:
+        return None
+    safe_id = _SAFE_KEY_RE.sub("_", str(trace_id or "")).strip("._-") or "unknown"
+    raw_dir = traces_dir / "raw"
+    target = raw_dir / f"{safe_id}.jsonl"
+    with _TRACE_IO_LOCK:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        with target.open("w", encoding="utf-8", newline="\n") as fp:
+            for item in raw_events:
+                fp.write(json.dumps(item, ensure_ascii=False) + "\n")
+    return target
+
+
+def load_raw_trace_archive(traces_dir: Path, trace_id: str) -> list[dict[str, Any]]:
+    """Load full sidecar raw trace archive by trace_id."""
+    safe_id = _SAFE_KEY_RE.sub("_", str(trace_id or "")).strip("._-") or "unknown"
+    target = traces_dir / "raw" / f"{safe_id}.jsonl"
+    if not target.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    with _TRACE_IO_LOCK:
+        for line in target.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except json.JSONDecodeError:
+                continue
+    return out
 
 
 def append_trace_record(traces_dir: Path, record: dict[str, Any]) -> Path:

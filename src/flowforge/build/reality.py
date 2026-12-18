@@ -1,4 +1,4 @@
-"""Read-only reality snapshot capture for target project repositories."""
+"""Read-only reality snapshot capture for local and remote Git project repositories."""
 
 from __future__ import annotations
 
