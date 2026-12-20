@@ -22,7 +22,7 @@ Git hook 与 Build Git Graph 拦截对受管分支的日常推送。这些是本
 
 1. 从验收后的 `develop` 为本次功能版本创建 `release/0.x.y` worktree，把 `VERSION` 改为对应 RC 版本并提交。发布分支只做回归修复。在干净的发布 worktree 运行 `bash scripts/check-ea-release.sh`，记录提交和结果。
 2. 可在该工作树执行 `bash desktop/wsl/install-service.sh rc --start`，在 Windows 运行 `.\desktop\scripts\build-win.ps1 -Channel rc -Launch`，和 Beta 并行预演。RC 冒烟不能代替 Stable + Beta 发布门槛。
-3. 在发布分支准备最终 `VERSION` 和安装包，记录确切提交。在可停机的窗口、或另一套隔离的 Windows + WSL 环境，安装该候选提交的 Stable 和当前 Beta。检查两窗口各自加载 8765 或 8766，Windows 本机访问各自的 `/api/meta` 应返回对应的 `channel`、预期 `version`、不同的仓库和数据目录。依次在桌面端启动、重启、停止每个后端，确认另一方仍能访问且 `runtime.boot_id` 未变。保存两端提交、构建版本和结果。升级前备份旧版；涉及当前会话时先安排切换窗口。
+3. 在发布分支准备最终 `VERSION` 和安装包，记录确切提交。在可停机的窗口、或另一套隔离的 Windows + WSL 环境，安装该候选提交的 Stable 和当前 Beta。检查两窗口各自加载 8765 或 8766，Windows 本机访问各自的 `/api/meta` 应返回对应的 `channel`、预期 `version`、不同的仓库和数据目录。依次在桌面端启动、重启、停止每个后端，确认另一方仍能访问且 `runtime.boot_id` 未变。在 Windows PowerShell 运行 `.\desktop\scriptsecord-windows-smoke.ps1`，提供 `-StableCommit`、`-BetaCommit` 的完整提交 SHA 和 `-EvidencePath`，并按提示执行桌面操作。脚本核对实例版本、端口、数据目录、停止状态及启动标识，并生成 JSON 证据。回到发布工作树运行 `bash scripts/check-ea-release.sh --windows-evidence /path/to/report.json`，只有输出 `Release gate passed` 才进入下一步。升级前备份旧版；涉及当前会话时先安排切换窗口。
 4. 全量回归和 Windows 实测均通过后，才把经验证的最终发布提交非快进合入 `main`。确认合并的文件树与候选一致，打与 `VERSION` 一致的带注释标签（例如 `v0.1.0`），由发布步骤推送 `main` 和这个标签。将发布修复作为独立功能分支回流 `develop`，保留 Beta 正在使用的版本号，经 Build 检查合并。
 5. 紧急修复从 `main` 建 `hotfix/0.x.y`，走同样的发布门槛，合回 `main` 并打 PATCH 标签；然后回流 `develop` 和进行中的发布分支。
 
