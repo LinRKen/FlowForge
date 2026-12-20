@@ -1,0 +1,35 @@
+#!/bin/sh
+# Protect against accidental pushes across all worktrees of this clone.
+set -eu
+reject() { printf 'FlowForge: %s
+' "$1" >&2; exit 1; }
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/develop)
+      [ "$1" = origin ] && [ "${FLOWFORGE_VERIFIED_DEVELOP:-}" = "$local_sha" ] &&
+        [ "$(git rev-parse --verify refs/heads/develop)" = "$local_sha" ] ||
+        reject 'develop can only be pushed by a verified Build merge.'
+      parents=$(git rev-list --parents -n 1 "$local_sha")
+      [ "$(printf '%s
+' "$parents" | awk '{print NF}')" -eq 3 ] || reject 'develop requires a two-parent merge commit.'
+      case "$remote_sha" in
+        *[!0]*) git merge-base --is-ancestor "$remote_sha" "$local_sha" ||
+                  reject 'remote develop is not an ancestor; reconcile it before retrying.' ;;
+      esac
+      ;;
+    refs/heads/main|refs/heads/release/*|refs/heads/hotfix/*|refs/tags/*)
+      [ "${FLOWFORGE_RELEASE_PUSH:-}" = 1 ] || reject "$remote_ref is managed by the release procedure."
+      [ "$local_ref" != '(delete)' ] || reject "$remote_ref cannot be deleted by the release procedure."
+      case "$remote_ref" in
+        refs/tags/*)
+          case "$remote_sha" in *[!0]*) reject 'existing release tags are immutable.' ;; esac
+          version=$(git show "$local_sha^{commit}:VERSION") || reject 'release tag has no VERSION file.'
+          [ "$remote_ref" = "refs/tags/v$version" ] || reject 'release tag must match VERSION.' ;;
+        *) case "$remote_sha" in
+             *[!0]*) git merge-base --is-ancestor "$remote_sha" "$local_sha" ||
+                      reject 'release refs must advance without rewriting history.' ;;
+           esac ;;
+      esac
+      ;;
+  esac
+done

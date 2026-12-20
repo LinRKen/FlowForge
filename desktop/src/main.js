@@ -26,8 +26,12 @@ const {
   stopBackend,
 } = require("./wsl-backend");
 
-const APP_ID = "com.flowforge.app";
-app.setAppUserModelId(APP_ID);
+const channel = require("./channel");
+app.setName(channel.name);
+app.setAppUserModelId(channel.id);
+const profilePath = path.join(app.getPath("appData"), channel.profile);
+fs.mkdirSync(profilePath, { recursive: true });
+app.setPath("userData", profilePath);
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -188,9 +192,10 @@ function applyThemeToWindow(theme, { persist = true } = {}) {
 }
 
 function syncAutoLaunch(enabled) {
-  if (!app.isPackaged) return;
+  if (!app.isPackaged || channel.key === "rc") return;
   try {
     app.setLoginItemSettings({
+      name: channel.id,
       openAtLogin: Boolean(enabled),
       path: process.execPath,
       args: ["--hidden"],
@@ -276,7 +281,7 @@ async function requestQuit() {
   if (isQuitting) return;
   const action = currentSettings.quitBackendAction || "keep_running";
   const distro = currentSettings.wslDistro || "Ubuntu-24.04";
-  const backendUrl = currentSettings.backendUrl || "http://127.0.0.1:8765";
+  const backendUrl = currentSettings.backendUrl || channel.backendUrl;
 
   if (action === "stop_backend") {
     const probe = await checkBackendHealth(backendUrl, 1200);
@@ -307,7 +312,7 @@ async function requestQuit() {
         buttons: ["保留 WSL2 后端继续运行", "一并停止 WSL2 后端", "取消"],
         defaultId: 0,
         cancelId: 2,
-        title: "退出 FlowForge",
+        title: "退出 " + channel.name,
         message: "是否顺便停止 WSL2 中的 FlowForge 后端服务？",
         detail: "保留后台运行可让 Monitor 巡检继续工作，且下次打开秒连。",
       });
@@ -325,7 +330,7 @@ async function requestQuit() {
 async function bootAppContent() {
   if (splashBooting || !mainWindow || mainWindow.isDestroyed()) return;
   splashBooting = true;
-  const backendUrl = currentSettings.backendUrl || "http://127.0.0.1:8765";
+  const backendUrl = currentSettings.backendUrl || channel.backendUrl;
   const distro = currentSettings.wslDistro || "Ubuntu-24.04";
 
   try {
@@ -361,7 +366,7 @@ function createTray() {
   const trayPath = getThemeAssetPath("tray", currentTheme);
   const icon = fs.existsSync(trayPath) ? nativeImage.createFromPath(trayPath) : nativeImage.createEmpty();
   tray = new Tray(icon);
-  tray.setToolTip("FlowForge");
+  tray.setToolTip(channel.name);
 
   const rebuildMenu = () => {
     const menu = Menu.buildFromTemplate([
@@ -378,7 +383,7 @@ function createTray() {
         label: "重启 WSL2 后端",
         click: async () => {
           const distro = currentSettings.wslDistro || "Ubuntu-24.04";
-          const url = currentSettings.backendUrl || "http://127.0.0.1:8765";
+          const url = currentSettings.backendUrl || channel.backendUrl;
           const probe = await checkBackendHealth(url, 1200);
           const active = Number(probe.meta?.runtime?.active_tasks || 0);
           if (active > 0) {
@@ -397,7 +402,7 @@ function createTray() {
             if (mainWindow && !mainWindow.isDestroyed()) {
               mainWindow.loadURL(url);
             }
-            dispatchNotification({ kind: "complete", title: "WSL2 后端已重启", body: "flowforge-web.service 已恢复运行" }, { force: true });
+            dispatchNotification({ kind: "complete", title: "WSL2 后端已重启", body: channel.unit + " 已恢复运行" }, { force: true });
           } else {
             dialog.showErrorBox("重启后端失败", res.error || "未知错误");
           }
@@ -407,7 +412,7 @@ function createTray() {
         label: "停止 WSL2 后端",
         click: async () => {
           const distro = currentSettings.wslDistro || "Ubuntu-24.04";
-          const url = currentSettings.backendUrl || "http://127.0.0.1:8765";
+          const url = currentSettings.backendUrl || channel.backendUrl;
           const probe = await checkBackendHealth(url, 1200);
           const active = Number(probe.meta?.runtime?.active_tasks || 0);
           if (active > 0) {
@@ -435,7 +440,7 @@ function createTray() {
       },
       { type: "separator" },
       {
-        label: "完全退出 FlowForge",
+        label: "完全退出 " + channel.name,
         click: () => {
           requestQuit().catch(() => {
             isQuitting = true;
@@ -456,10 +461,10 @@ function createWindow() {
   const bounds = clampBounds(currentSettings.windowBounds);
   const isDark = normalizeTheme(currentTheme) === "dark";
   const iconPath = getThemeAssetPath("window", currentTheme);
-  const backendOrigin = new URL(currentSettings.backendUrl || "http://127.0.0.1:8765").origin;
+  const backendOrigin = new URL(currentSettings.backendUrl || channel.backendUrl).origin;
 
   mainWindow = new BrowserWindow({
-    title: "FlowForge",
+    title: channel.name,
     width: bounds.width,
     height: bounds.height,
     x: bounds.x,
@@ -529,6 +534,7 @@ function createWindow() {
   });
 
   // External links open in system browser instead of inside app shell
+  mainWindow.on("page-title-updated", (event) => event.preventDefault());
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith(backendOrigin) || url.startsWith("file://")) {
       return { action: "allow" };
@@ -605,7 +611,7 @@ function registerIpc() {
 
   ipcMain.handle("ffa:backend-status", async () => {
     const distro = currentSettings.wslDistro || "Ubuntu-24.04";
-    const url = currentSettings.backendUrl || "http://127.0.0.1:8765";
+    const url = currentSettings.backendUrl || channel.backendUrl;
     const [health, svc] = await Promise.all([
       checkBackendHealth(url, 1500),
       getSystemdStatus(distro),
@@ -615,7 +621,7 @@ function registerIpc() {
 
   ipcMain.handle("ffa:backend-restart", async () => {
     const distro = currentSettings.wslDistro || "Ubuntu-24.04";
-    const url = currentSettings.backendUrl || "http://127.0.0.1:8765";
+    const url = currentSettings.backendUrl || channel.backendUrl;
     const res = await restartBackend(distro, url);
     if (res.ok && mainWindow && !mainWindow.isDestroyed()) {
       const curUrl = mainWindow.webContents.getURL();
@@ -658,7 +664,7 @@ app.on("second-instance", () => {
 
 app.whenReady().then(() => {
   const userDataDir = app.getPath("userData");
-  migrateLegacySettings(userDataDir);
+  if (channel.key === "stable") migrateLegacySettings(userDataDir);
   settingsStore = createSettingsStore(userDataDir);
   currentSettings = settingsStore.load();
   currentTheme = normalizeTheme(currentSettings.lastTheme);

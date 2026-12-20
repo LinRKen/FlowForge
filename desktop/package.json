@@ -1,11 +1,10 @@
 {
   "name": "flowforge-desktop",
-  "version": "0.1.0",
+  "version": "0.0.0",
   "description": "Windows Desktop Shell for FlowForge",
   "main": "src/main.js",
   "scripts": {
-    "start": "electron .",
-    "pack": "electron-builder --win dir"
+    "start": "electron ."
   },
   "devDependencies": {
     "electron": "^35.0.0",
@@ -21,7 +20,8 @@
     "files": [
       "src/**/*",
       "assets/**/*",
-      "package.json"
+      "package.json",
+      "channels.json"
     ],
     "asar": true,
     "asarUnpack": [
@@ -34,5 +34,6 @@
       "icon": "assets/icon.ico",
       "signAndEditExecutable": false
     }
-  }
+  },
+  "private": true
 }

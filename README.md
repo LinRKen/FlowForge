@@ -15,3 +15,5 @@ Install Python dependencies (`PyYAML` and `aiohttp`) with `python3 -m pip instal
 - `flowforge.executor`: Minimal sequential plan executor, `runtime/runs/<run_id>/` ledger, external breakpoints, soft pause (`pause.flag`), explicit resume, reality state snapshots, and bidirectional `PLANS.md ↔ plan.json` sync (`flowforge.executor.plan_sync`, `python3 -m flowforge.scripts.plan_sync`).
 
 - `flowforge.web`: Local `aiohttp` Web console with safe auto-reload (`python3 -m flowforge.web`), bidirectional `PLANS.md` auto-sync, live running status indicators, SSE run monitoring, breakpoints/explicit resume, and a desktop-style Chat Workbench supporting image upload and inline preview.
+
+For the Windows + WSL EA workflow, see [development and release instructions](docs/ea-release.md).

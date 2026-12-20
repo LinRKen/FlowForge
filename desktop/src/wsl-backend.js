@@ -4,7 +4,8 @@ const http = require("node:http");
 const https = require("node:https");
 const path = require("node:path");
 
-const SERVICE_NAME = "flowforge-web.service";
+const channel = require("./channel");
+const SERVICE_NAME = channel.unit;
 const WINDOWS_WSL_EXE = process.env.SystemRoot
   ? path.join(process.env.SystemRoot, "System32", "wsl.exe")
   : "wsl.exe";
@@ -62,6 +63,10 @@ function checkBackendHealth(backendUrl, timeoutMs = 1500) {
           }
           try {
             const meta = JSON.parse(text);
+            if (meta.channel !== channel.key) {
+              done({ ok: false, meta: null, error: '后端通道不匹配：' + (meta.channel || 'unknown') });
+              return;
+            }
             done({ ok: true, meta, error: null });
           } catch (err) {
             done({ ok: false, meta: null, error: `JSON 解析失败: ${err.message}` });
@@ -130,7 +135,7 @@ async function ensureBackendRunning(distro, backendUrl, onStatus = () => {}) {
   onStatus(`正在唤醒 WSL2 (${distro}) 并启动 ${SERVICE_NAME}...`);
   const startRes = await runWsl(
     distro,
-    `systemctl --user start ${SERVICE_NAME} || { if [ -x /home/lrk/FlowForge-agy/desktop/wsl/install-service.sh ]; then /home/lrk/FlowForge-agy/desktop/wsl/install-service.sh; else exit 1; fi; }`,
+    `systemctl --user start ${SERVICE_NAME}`,
     30000
   );
   if (!startRes.ok) {
@@ -141,7 +146,7 @@ async function ensureBackendRunning(distro, backendUrl, onStatus = () => {}) {
     };
   }
 
-  onStatus("WSL2 服务已触发，正在等待 http://127.0.0.1:8765 就绪...");
+  onStatus("WSL2 服务已触发，正在等待后端端口就绪...");
   const deadline = Date.now() + 35000;
   let lastErr = "等待端口响应超时";
   while (Date.now() < deadline) {

@@ -362,6 +362,7 @@ def execute_git_action(
     force: bool = False,
     allow_dangerous_override: bool = False,
     backup_ref: str | None = None,
+    git_workflow: str | None = None,
 ) -> dict[str, Any]:
     repo = Path(repo_path).expanduser().resolve()
     act = str(action or "").strip().lower()
@@ -382,18 +383,27 @@ def execute_git_action(
             branch=br,
             raw_command=raw_cmd,
             push_policy=push_policy,
+            git_workflow=git_workflow,
             allow_dangerous_override=allow_dangerous_override,
         )
         if not decision.allowed:
             return {"ok": False, "action": "push", "policy": decision.as_dict()}
-        push_args = ["push"]
+        push_ref = br
+        if git_workflow == 'git-flow':
+            _git(repo, 'check-ref-format', '--branch', br)
+            ref = 'refs/heads/' + br
+            _git(repo, 'show-ref', '--verify', ref)
+            push_ref = ref + ':' + ref
+        push_args = ["-c", "push.followTags=false", "push"]
         if force:
             push_args.append("--force")
-        push_args.extend(["origin", br])
+        push_args.extend(["origin", "--", push_ref])
         res = _git(repo, *push_args)
         return {"ok": True, "action": "push", "branch": br, "policy": decision.as_dict(), "output": (res.stdout + res.stderr).strip()}
 
     if act == "undo_merge":
+        if git_workflow == 'git-flow':
+            raise ValueError('Git Flow 使用功能分支提交 revert，保留 develop 历史。')
         ref = str(backup_ref or "").strip()
         if not ref.startswith("refs/flowforge/pre-merge/"):
             raise ValueError("仅允许使用 refs/flowforge/pre-merge/* 备份引用撤销合并。")

@@ -1,99 +1,68 @@
 ﻿param(
+  [ValidateSet("stable", "beta", "rc")]
+  [string]$Channel = "stable",
+  [switch]$BuildOnly,
   [switch]$SkipInstall,
   [switch]$Launch
 )
 
 $ErrorActionPreference = "Stop"
+$Channel = $Channel.ToLowerInvariant()
+$SourceDir = Split-Path -Parent $PSScriptRoot
+$Version = (Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $SourceDir) "VERSION")).Trim()
+if ($Version -cnotmatch '^0[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-(beta|rc)[.][1-9][0-9]*)?$') { throw "Invalid EA VERSION: $Version" }
+if ($Channel -eq 'stable' -and $Version.Contains('-')) { throw 'Stable builds require a final version.' }
+if ($Channel -eq 'rc' -and $Version -cnotmatch '-rc[.][1-9][0-9]*$') { throw 'RC builds require an RC version.' }
 
-$SourceDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$BuildDir = Join-Path $env:LOCALAPPDATA "FlowForge-build"
-$LegacyBuildDir = Join-Path $env:LOCALAPPDATA "FlowForge-agy-build"
-$InstallDir = Join-Path $env:LOCALAPPDATA "Programs\FlowForge"
-$LegacyInstallDir = Join-Path $env:LOCALAPPDATA "Programs\FlowForge-agy"
+$Profile = (Get-Content -Raw -LiteralPath (Join-Path $SourceDir 'channels.json') | ConvertFrom-Json).$Channel
+$ProductName = $Profile.name
+$ExeName = "$ProductName.exe"
+$BuildDir = Join-Path $env:LOCALAPPDATA ($ProductName.Replace(' ', '-') + '-build')
+$InstallDir = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') $ProductName
+$ExePath = Join-Path $InstallDir $ExeName
 
-if ((Test-Path $LegacyBuildDir) -and (-not (Test-Path $BuildDir))) {
-  Write-Host "[0/5] Migrating build cache directory from FlowForge-agy-build to FlowForge-build..."
-  Move-Item -Force $LegacyBuildDir $BuildDir
-}
-
-Write-Host "[1/5] Syncing desktop source to NTFS build directory: $BuildDir"
+Write-Host "Building $ProductName $Version in $BuildDir"
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
-foreach ($sub in @("src", "assets")) {
+foreach ($sub in @('src', 'assets')) {
   $dstSub = Join-Path $BuildDir $sub
-  if (Test-Path $dstSub) {
-    Remove-Item -Recurse -Force $dstSub
-  }
-  Copy-Item -Recurse -Force (Join-Path $SourceDir $sub) $dstSub
+  if (Test-Path -LiteralPath $dstSub) { Remove-Item -LiteralPath $dstSub -Recurse -Force }
+  Copy-Item -LiteralPath (Join-Path $SourceDir $sub) -Destination $dstSub -Recurse
 }
-Copy-Item -Force (Join-Path $SourceDir "package.json") (Join-Path $BuildDir "package.json")
+Copy-Item -Force -LiteralPath (Join-Path $SourceDir 'channels.json') -Destination $BuildDir
+$Package = Get-Content -Raw -LiteralPath (Join-Path $SourceDir 'package.json') | ConvertFrom-Json
+$Package.version = $Version
+$Package.build.appId = $Profile.id
+$Package.build.productName = $ProductName
+$Package | Add-Member -NotePropertyName flowforgeChannel -NotePropertyValue $Channel
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+[IO.File]::WriteAllText((Join-Path $BuildDir 'package.json'), ($Package | ConvertTo-Json -Depth 12), $Utf8)
 
 Push-Location $BuildDir
 try {
-  $electronExe = Join-Path $BuildDir "node_modules\electron\dist\electron.exe"
-  if (-not ($SkipInstall -and (Test-Path $electronExe))) {
-    Write-Host "[2/5] Installing npm dependencies (electron & electron-builder)..."
-    & npm install --no-audit --no-fund
-    if ($LASTEXITCODE -ne 0) {
-      throw "npm install failed with exit code $LASTEXITCODE"
-    }
-  } else {
-    Write-Host "[2/5] Skipping npm install (-SkipInstall, cached electron present)."
+  if (-not ($SkipInstall -and (Test-Path 'node_modules/electron/dist/electron.exe'))) {
+    & npm.cmd install --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw "npm install failed ($LASTEXITCODE)" }
   }
+  $env:CSC_IDENTITY_AUTO_DISCOVERY = 'false'
+  & npx.cmd --no-install electron-builder --win dir
+  if ($LASTEXITCODE -ne 0) { throw "electron-builder failed ($LASTEXITCODE)" }
+  $UnpackedDir = Join-Path $BuildDir 'dist/win-unpacked'
+  $Artifact = Join-Path $UnpackedDir $ExeName
+  if (-not (Test-Path -LiteralPath $Artifact)) { throw "Build artifact not found: $Artifact" }
+  $Editor = @('node_modules/rcedit/bin/rcedit-x64.exe', 'node_modules/rcedit/bin/rcedit.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  if (-not $Editor) { throw 'rcedit executable missing' }
+  & (Resolve-Path $Editor).Path $Artifact --set-icon (Join-Path $BuildDir 'assets/icon.ico') --set-version-string ProductName $ProductName --set-version-string FileDescription $ProductName --set-version-string ProductVersion $Version --set-file-version ($Version.Split('-')[0])
+  if ($LASTEXITCODE -ne 0) { throw "rcedit failed ($LASTEXITCODE)" }
+} finally { Pop-Location }
 
-  Write-Host "[3/5] Building unpacked Windows app with electron-builder..."
-  if (Test-Path (Join-Path $BuildDir "dist")) {
-    Remove-Item -Recurse -Force (Join-Path $BuildDir "dist")
-  }
-  $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
-  & npx --no-install electron-builder --win dir
-  if ($LASTEXITCODE -ne 0) {
-    throw "electron-builder failed with exit code $LASTEXITCODE"
-  }
-
-  $builtExe = Join-Path $BuildDir "dist\win-unpacked\FlowForge.exe"
-  $rceditExe = Join-Path $BuildDir "node_modules\rcedit\bin\rcedit-x64.exe"
-  if (-not (Test-Path $rceditExe)) {
-    $rceditExe = Join-Path $BuildDir "node_modules\rcedit\bin\rcedit.exe"
-  }
-  if (Test-Path $rceditExe) {
-    Write-Host "  Embedding icon and Windows metadata via rcedit..."
-    & $rceditExe $builtExe --set-icon (Join-Path $BuildDir "assets\icon.ico") --set-version-string "ProductName" "FlowForge" --set-version-string "FileDescription" "FlowForge"
-    if ($LASTEXITCODE -ne 0) {
-      throw "rcedit failed with exit code $LASTEXITCODE"
-    }
-  } else {
-    Write-Warning "rcedit executable not found; skipping icon embedding."
-  }
-} finally {
-  Pop-Location
-}
-
-$UnpackedDir = Join-Path $BuildDir "dist\win-unpacked"
-if (-not (Test-Path (Join-Path $UnpackedDir "FlowForge.exe"))) {
-  throw "Build artifact not found: $UnpackedDir\FlowForge.exe"
-}
-
-Write-Host "[4/5] Deploying to $InstallDir ..."
-$running = Get-Process -Name "FlowForge", "FlowForge-agy" -ErrorAction SilentlyContinue
-if ($running) {
-  Write-Host "  Stopping running FlowForge / legacy FlowForge-agy instance(s)..."
-  $running | Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 800
-}
-
+if ($BuildOnly) { Write-Host "Built $Artifact"; return }
+$running = Get-Process -Name $ProductName -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ExePath }
+if ($running) { throw "Quit $ProductName from its tray menu before updating it." }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-& robocopy $UnpackedDir $InstallDir /MIR /NFL /NDL /NJH /NJS /NC /NS | Out-Null
-if ($LASTEXITCODE -gt 7) {
-  throw "robocopy failed with exit code $LASTEXITCODE"
-}
+& robocopy.exe $UnpackedDir $InstallDir /MIR /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+if ($LASTEXITCODE -gt 7) { throw "robocopy failed ($LASTEXITCODE)" }
 
-Write-Host "[5/5] Creating Desktop and Start Menu shortcuts with AppUserModelID..."
-$ExePath = Join-Path $InstallDir "FlowForge.exe"
-$IconPath = Join-Path $InstallDir "resources\app.asar.unpacked\assets\icon.ico"
-if (-not (Test-Path $IconPath)) {
-  $IconPath = $ExePath
-}
-
+if (-not ('FfaShortcutHelper.ShortcutCreator' -as [type])) {
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -198,52 +167,12 @@ namespace FfaShortcutHelper {
 }
 "@
 
-$DesktopDir = [Environment]::GetFolderPath("Desktop")
-$DesktopLnk = Join-Path $DesktopDir "FlowForge.lnk"
-$StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+}
+$DesktopDir = [Environment]::GetFolderPath('Desktop')
+$StartMenuDir = [Environment]::GetFolderPath('Programs')
 New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
-$StartMenuLnk = Join-Path $StartMenuDir "FlowForge.lnk"
-
-[FfaShortcutHelper.ShortcutCreator]::Create($DesktopLnk, $ExePath, $InstallDir, $IconPath, "FlowForge 桌面控制台", "com.flowforge.app")
-[FfaShortcutHelper.ShortcutCreator]::Create($StartMenuLnk, $ExePath, $InstallDir, $IconPath, "FlowForge 桌面控制台", "com.flowforge.app")
-
-# Clean up legacy FlowForge-agy shortcuts, install directory, and stale startup entries
-foreach ($oldLnk in @(
-  (Join-Path $DesktopDir "FlowForge-agy.lnk"),
-  (Join-Path $StartMenuDir "FlowForge-agy.lnk")
-)) {
-  if (Test-Path $oldLnk) {
-    Write-Host "  Removing legacy shortcut: $oldLnk"
-    Remove-Item -Force $oldLnk -ErrorAction SilentlyContinue
-  }
+foreach ($shortcutDir in @($DesktopDir, $StartMenuDir)) {
+  [FfaShortcutHelper.ShortcutCreator]::Create((Join-Path $shortcutDir "$ProductName.lnk"), $ExePath, $InstallDir, $ExePath, $ProductName, $Profile.id)
 }
-
-if (Test-Path $LegacyInstallDir) {
-  Write-Host "  Removing legacy install directory: $LegacyInstallDir"
-  Remove-Item -Recurse -Force $LegacyInstallDir -ErrorAction SilentlyContinue
-}
-
-$runRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-if (Test-Path $runRegPath) {
-  $runProps = Get-ItemProperty -Path $runRegPath -ErrorAction SilentlyContinue
-  if ($runProps) {
-    foreach ($prop in $runProps.PSObject.Properties) {
-      if ($prop.MemberType -eq "NoteProperty" -and $prop.Name -notin @("PSPath","PSParentPath","PSChildName","PSDrive","PSProvider")) {
-        $val = [string]$prop.Value
-        if ($val -like "*Programs\FlowForge-agy*") {
-          Write-Host "  Removing legacy Run entry: $($prop.Name)"
-          Remove-ItemProperty -Path $runRegPath -Name $prop.Name -ErrorAction SilentlyContinue
-        }
-      }
-    }
-  }
-}
-
-Write-Host "DONE!"
-Write-Host "  Executable : $ExePath"
-Write-Host "  Desktop    : $DesktopLnk"
-Write-Host "  Start Menu : $StartMenuLnk"
-
-if ($Launch) {
-  Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir
-}
+Write-Host "Installed $ExePath"
+if ($Launch) { Start-Process -FilePath $ExePath -WorkingDirectory $InstallDir }

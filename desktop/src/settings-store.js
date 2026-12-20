@@ -1,3 +1,4 @@
+const channel = require("./channel");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -7,13 +8,13 @@ const VALID_NOTIFY_MODES = new Set(["background_only", "always", "action_only", 
 
 const DEFAULT_SETTINGS = {
   wslDistro: "Ubuntu-24.04",
-  backendUrl: "http://127.0.0.1:8765",
+  backendUrl: channel.backendUrl,
   closeAction: "minimize_to_tray",
   quitBackendAction: "keep_running",
   autoLaunch: false,
   lastTheme: "light",
   globalShortcutEnabled: true,
-  globalShortcut: "Alt+Shift+F",
+  globalShortcut: channel.shortcut,
   notifications: {
     mode: "background_only",
     onComplete: true,
@@ -40,16 +41,6 @@ function sanitizeSettings(raw) {
 
   if (typeof raw.wslDistro === "string" && raw.wslDistro.trim()) {
     base.wslDistro = raw.wslDistro.trim();
-  }
-  if (typeof raw.backendUrl === "string" && raw.backendUrl.trim()) {
-    try {
-      const u = new URL(raw.backendUrl.trim());
-      if (u.protocol === "http:" || u.protocol === "https:") {
-        base.backendUrl = u.origin;
-      }
-    } catch {
-      // keep default
-    }
   }
   if (VALID_CLOSE_ACTIONS.has(raw.closeAction)) {
     base.closeAction = raw.closeAction;

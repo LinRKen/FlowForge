@@ -35,7 +35,7 @@ GIT_WORKFLOW_PRESETS: dict[str, dict[str, Any]] = {
         "feature_prefix": "feature/",
         "summary": "长期维护 main 与 develop 双分支，日常开发在 feature/* 分支进行并合入 develop，发布前切 release/*。",
         "agent_rules": (
-            "Git 工作流：Git Flow。日常开发从 develop 切出 feature/* 分支并合回 develop，禁止直接推送未经发布流程的提交到 main。"
+            "Git 工作流：Git Flow。日常开发从 develop 切出 feature/* 分支并经批准检查后由 Build 非快进合入并推送 develop；main、发布分支和版本标签由发布流程管理。"
         ),
     },
     "experiment-flow": {
@@ -101,6 +101,7 @@ def evaluate_push_policy(
     push_policy: str = "feature_auto",
     protected_branches: tuple[str, ...] = DEFAULT_PROTECTED_BRANCHES,
     allow_dangerous_override: bool = False,
+    git_workflow: str | None = None,
 ) -> PushPolicyDecision:
     """Evaluate B6 3-tier git push policy.
 
@@ -157,6 +158,15 @@ def evaluate_push_policy(
                     parsed_branch = rhs
             else:
                 parsed_branch = spec
+
+    if git_workflow == 'git-flow' and parsed_branch:
+        ref = parsed_branch.removeprefix('refs/heads/')
+        if ref == 'develop':
+            return PushPolicyDecision(False, 'git_flow_managed', 'warn',
+                                      'develop 只允许 Build 通过批准检查后推送。', parsed_branch)
+        if ref == 'main' or ref.startswith(('release/', 'hotfix/', 'refs/tags/')):
+            return PushPolicyDecision(False, 'git_flow_managed', 'warn',
+                                      '此引用只能在发布流程中更新。', parsed_branch)
 
     # Tier 3: Hard-block force / remote branch delete unless explicitly overridden
     if is_force or is_delete:

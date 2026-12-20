@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_m.add_argument("--target", default=None)
     p_m.add_argument("--squash", action="store_true")
     p_m.add_argument("--no-verify", action="store_true")
+    p_m.add_argument("--check", action="append", help="Approved check command to run (repeatable)")
     p_m.add_argument("-m", "--message", default=None)
 
     p_d = sub.add_parser("discard", help="Discard and remove a worktree")
@@ -60,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
             proj,
             args.wt_id,
             run_verify=not args.no_verify,
+            selected_checks=args.check,
             target_branch=args.target,
             squash=args.squash,
             commit_message=args.message,
@@ -72,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"Unknown command: {args.cmd}")
 
     print(json.dumps(res, ensure_ascii=False))
-    return 0
+    return 1 if res.get("ok") is False or (res.get("push") or {}).get("ok") is False else 0
 
 
 if __name__ == "__main__":

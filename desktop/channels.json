@@ -1,0 +1,5 @@
+{
+  "stable": {"name": "FlowForge", "id": "com.flowforge.app", "profile": "flowforge-desktop", "port": 8765, "unit": "flowforge-web.service", "shortcut": "Alt+Shift+F"},
+  "beta": {"name": "FlowForge Beta", "id": "com.flowforge.beta", "profile": "flowforge-beta-desktop", "port": 8766, "unit": "flowforge-beta.service", "shortcut": "Alt+Shift+B"},
+  "rc": {"name": "FlowForge RC", "id": "com.flowforge.rc", "profile": "flowforge-rc-desktop", "port": 8767, "unit": "flowforge-rc.service", "shortcut": "Alt+Shift+R"}
+}

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import os
 import queue
 import re
 from datetime import datetime
@@ -338,10 +339,16 @@ def create_app(
     async def handle_index(_request: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC_DIR / "index.html")
 
+    version_file = REPOSITORY_ROOT / "VERSION"
+    product_version = version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else None
+    channel = os.environ.get("FLOWFORGE_CHANNEL", "local")
+
     # --- Meta, agy discovery & templates ---
     async def handle_meta(_request: web.Request) -> web.Response:
         return web.json_response(
             {
+                "version": product_version,
+                "channel": channel,
                 "repository_root": str(REPOSITORY_ROOT),
                 "state_db_path": str(run_manager.state_db.db_path),
                 "skills_dir": str(cfg.skills_dir),

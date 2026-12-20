@@ -147,6 +147,9 @@ export function createBuildView(container, ctx) {
                 <button id="bd-open-git" class="btn btn-sm btn-primary" type="button">打开 Git Graph</button>
               </div>
             </div>
+            ${proj.git_workflow === "git-flow" ? `<label style="display:block;margin-top:10px;">批准检查（每行一条）
+              <textarea id="bd-approved-checks" class="input mono" rows="4" style="width:100%;">${esc((proj.verify_commands || []).join("\n"))}</textarea>
+              </label><button id="bd-save-checks" type="button" class="btn btn-sm">保存检查目录</button>` : ""}
             <div class="build-kv-row" style="margin-top:12px;">
               <label>沙盒等级
                 <select id="bd-sandbox-sel" class="input" style="width:auto;">
@@ -183,10 +186,14 @@ export function createBuildView(container, ctx) {
                       <div class="muted mono" style="font-size:11px;">${esc(w.path)}</div>
                     </div>
                     <div class="row" style="gap:6px;">
+                      ${proj.git_workflow === "git-flow" && w.status === "active" ? (proj.verify_commands || []).map((cmd, index) => `
+                        <label class="muted"><input type="checkbox" data-check="${index}" /> ${esc(cmd)}</label>`).join("") : ""}
                       ${w.status === "active"
                         ? `<button class="btn btn-xs btn-primary bd-wt-merge" data-wt="${esc(w.id)}" type="button">验收并合并</button>
                            <button class="btn btn-xs btn-ghost bd-wt-discard" data-wt="${esc(w.id)}" type="button">丢弃</button>`
-                        : w.backup_ref
+                        : w.push_error && proj.git_workflow === "git-flow"
+                          ? `<button class="btn btn-xs bd-wt-merge" data-wt="${esc(w.id)}" data-retry="true" type="button">重试推送</button>`
+                        : w.backup_ref && proj.git_workflow !== "git-flow"
                           ? `<button class="btn btn-xs btn-ghost bd-wt-undo" data-ref="${esc(w.backup_ref)}" type="button">↩ 一键撤销合并</button>`
                           : ""}
                     </div>
@@ -260,6 +267,11 @@ export function createBuildView(container, ctx) {
       container.querySelector("#bd-sandbox-sel")?.addEventListener("change", (e) => patchField({ sandbox_tier: e.target.value }).catch((err) => ctx.toast(err.message, "err")));
       container.querySelector("#bd-push-sel")?.addEventListener("change", (e) => patchField({ push_policy: e.target.value }).catch((err) => ctx.toast(err.message, "err")));
 
+      container.querySelector("#bd-save-checks")?.addEventListener("click", () => {
+        const verify_commands = container.querySelector("#bd-approved-checks").value.split("\n").map((cmd) => cmd.trim()).filter(Boolean);
+        patchField({ verify_commands }).catch((err) => ctx.toast(err.message, "err"));
+      });
+
       container.querySelector("#bd-new-wt")?.addEventListener("click", async () => {
         const task = window.prompt("输入新 Worktree 任务短名（如 feat-eval）：");
         if (!task || !task.trim()) return;
@@ -278,12 +290,20 @@ export function createBuildView(container, ctx) {
       container.querySelectorAll(".bd-wt-merge").forEach((btn) => {
         btn.onclick = async () => {
           const wtId = btn.dataset.wt;
+          const selected_checks = Array.from(btn.closest(".build-wt-row").querySelectorAll("input[data-check]:checked"))
+            .map((check) => proj.verify_commands[Number(check.dataset.check)]);
+          if (proj.git_workflow === "git-flow" && !btn.dataset.retry && !selected_checks.length) {
+            ctx.toast("请选择至少一项批准检查", "warn");
+            return;
+          }
+          btn.disabled = true;
           try {
             const res = await apiFetch(`/api/build/projects/${encodeURIComponent(proj.project_id)}/worktrees/${encodeURIComponent(wtId)}/merge`, {
               method: "POST",
-              body: { run_verify: true },
+              body: { run_verify: true, selected_checks },
             });
-            ctx.toast(res.ok ? `已通过验收并合并 (${res.merged_sha?.slice(0, 8)})` : "验收门禁未通过", res.ok ? "ok" : "warn");
+            if (res.push?.ok === false) ctx.toast("本地已合并；远端推送失败：" + res.push.error, "warn");
+            else ctx.toast(res.ok ? `已通过验收并合并 (${res.merged_sha?.slice(0, 8)})` : "验收门禁未通过", res.ok ? "ok" : "warn");
             await refresh();
           } catch (err) {
             ctx.toast(err.message, "err");

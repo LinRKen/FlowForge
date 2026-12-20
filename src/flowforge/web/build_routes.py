@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, Callable
 
@@ -134,13 +135,18 @@ def register_build_routes(
 
     async def handle_build_push_check(request: web.Request) -> web.Response:
         body = await read_json_body(request)
+        project_id = str(body.get('project_id') or '').strip()
+        proj = _find_project(project_id) if project_id else None
         decision = evaluate_push_policy(
+            git_workflow=proj.git_workflow if proj else None,
             branch=body.get("branch"),
             raw_command=body.get("command"),
             push_policy=str(body.get("push_policy") or "feature_auto"),
             allow_dangerous_override=bool(body.get("allow_dangerous_override", False)),
         )
         return web.json_response(decision.as_dict())
+
+    worktree_lock = asyncio.Lock()
 
     async def handle_worktrees_list(request: web.Request) -> web.Response:
         proj = _find_project(request.match_info["project_id"])
@@ -152,13 +158,14 @@ def register_build_routes(
         task_slug = str(body.get("task") or body.get("task_slug") or "").strip()
         if not task_slug:
             raise ValueError("task 不能为空。")
-        rec = wt_mgr.create_worktree(
-            proj,
-            task_slug=task_slug,
-            base_ref=str(body.get("base_ref") or "HEAD"),
-            copy_dirty_draft=bool(body.get("copy_dirty_draft", False)),
-            parent_conv_id=body.get("parent_conv_id"),
-        )
+        async with worktree_lock:
+            rec = wt_mgr.create_worktree(
+                proj,
+                task_slug=task_slug,
+                base_ref=str(body.get("base_ref") or "HEAD"),
+                copy_dirty_draft=bool(body.get("copy_dirty_draft", False)),
+                parent_conv_id=body.get("parent_conv_id"),
+            )
         return web.json_response({"ok": True, "worktree": rec}, status=201)
 
     async def handle_worktree_merge(request: web.Request) -> web.Response:
@@ -166,22 +173,25 @@ def register_build_routes(
         wt_id = request.match_info["wt_id"]
         body = await read_json_body(request)
         monitors = get_active_monitors() if get_active_monitors else []
-        res = wt_mgr.merge_worktree(
-            proj,
-            wt_id,
-            run_verify=bool(body.get("run_verify", True)),
-            target_branch=body.get("target_branch"),
-            squash=bool(body.get("squash", False)),
-            commit_message=body.get("commit_message"),
-            active_monitors=monitors,
-        )
+        checks = body.get("selected_checks")
+        async with worktree_lock:
+            res = await asyncio.to_thread(
+                wt_mgr.merge_worktree, proj, wt_id,
+                run_verify=bool(body.get("run_verify", True)),
+                target_branch=body.get("target_branch"),
+                squash=bool(body.get("squash", False)),
+                selected_checks=checks if isinstance(checks, list) else None,
+                commit_message=body.get("commit_message"),
+                active_monitors=monitors,
+            )
         return web.json_response(res, status=200 if res.get("ok") else 409)
 
     async def handle_worktree_discard(request: web.Request) -> web.Response:
         proj = _find_project(request.match_info["project_id"])
         wt_id = request.match_info["wt_id"]
         monitors = get_active_monitors() if get_active_monitors else []
-        res = wt_mgr.discard_worktree(proj, wt_id, active_monitors=monitors)
+        async with worktree_lock:
+            res = wt_mgr.discard_worktree(proj, wt_id, active_monitors=monitors)
         return web.json_response(res)
 
     async def handle_worktree_undo_merge(request: web.Request) -> web.Response:
@@ -216,37 +226,40 @@ def register_build_routes(
         return web.json_response({"ok": True, "process": bg_mgr.stop(proc_id)})
 
     # Stage 4: Classic Git Graph & arbitrary 2-commit diff
-    def _resolve_repo_for_git(request_or_body: Any, *, query_dict: Any = None) -> tuple[Path, str]:
+    def _resolve_repo_for_git(request_or_body: Any, *, query_dict: Any = None) -> tuple[Path, str, str | None]:
         q = query_dict if query_dict is not None else request_or_body
         pid = str(q.get("project_id") or "").strip()
         raw_repo = str(q.get("repo") or "").strip()
         push_policy = "feature_auto"
+        workflow = None
         if pid:
             proj = _find_project(pid)
             push_policy = proj.push_policy
+            workflow = proj.git_workflow
             if proj.local_repo:
-                return Path(proj.local_repo), push_policy
+                return Path(proj.local_repo), push_policy, workflow
         if raw_repo:
-            return Path(raw_repo), push_policy
-        return REPOSITORY_ROOT, push_policy
+            return Path(raw_repo), push_policy, workflow
+        return REPOSITORY_ROOT, push_policy, workflow
 
     async def handle_git_graph(request: web.Request) -> web.Response:
-        repo_p, _ = _resolve_repo_for_git(request.query)
+        repo_p, _, _ = _resolve_repo_for_git(request.query)
         mode = str(request.query.get("mode") or "classic")
         limit = int(request.query.get("limit") or 80)
         return web.json_response(build_git_graph(repo_p, limit=limit, mode=mode))
 
     async def handle_git_diff(request: web.Request) -> web.Response:
-        repo_p, _ = _resolve_repo_for_git(request.query)
+        repo_p, _, _ = _resolve_repo_for_git(request.query)
         to_ref = str(request.query.get("to") or request.query.get("to_ref") or "HEAD").strip()
         from_ref = str(request.query.get("from") or request.query.get("from_ref") or "").strip() or None
         return web.json_response(compute_commit_diff(repo_p, to_ref=to_ref, from_ref=from_ref))
 
     async def handle_git_action(request: web.Request) -> web.Response:
         body = await read_json_body(request)
-        repo_p, proj_policy = _resolve_repo_for_git(body)
+        repo_p, proj_policy, workflow = _resolve_repo_for_git(body)
         res = execute_git_action(
             repo_p,
+            git_workflow=workflow,
             action=str(body.get("action") or ""),
             branch=body.get("branch"),
             message=body.get("message"),
