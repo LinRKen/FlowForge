@@ -460,6 +460,11 @@ def create_app(
         body = await _read_json_body(request)
         return web.json_response({"room": teamwork.update_room_settings(room_id, body)})
 
+    async def handle_room_agent_config_patch(request: web.Request) -> web.Response:
+        room_id = request.match_info["room_id"]
+        body = await _read_json_body(request)
+        return web.json_response({"room": teamwork.update_room_agent_config(room_id, body)})
+
     async def handle_room_spec_patch(request: web.Request) -> web.Response:
         room_id = request.match_info["room_id"]
         body = await _read_json_body(request)
@@ -1813,6 +1818,7 @@ def create_app(
     app.router.add_post("/api/rooms", handle_rooms_create)
     app.router.add_get("/api/rooms/{room_id}", handle_room_detail)
     app.router.add_patch("/api/rooms/{room_id}", handle_room_patch)
+    app.router.add_patch("/api/rooms/{room_id}/agents", handle_room_agent_config_patch)
     app.router.add_patch("/api/rooms/{room_id}/spec", handle_room_spec_patch)
     app.router.add_post("/api/rooms/{room_id}/uploads", handle_room_upload)
     app.router.add_post("/api/rooms/{room_id}/messages", handle_room_messages_post)

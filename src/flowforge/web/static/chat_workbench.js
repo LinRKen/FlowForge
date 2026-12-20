@@ -13,6 +13,7 @@ import {
   modelBrandIconHtml,
   resolveModelSelection,
 } from "./api.js";
+import { createRoomAgentPanel } from "./wb_agent_panel.js";
 import { renderContextMinimap } from "./wb_minimap.js";
 import {
   bindRoomHeaderEvents,
@@ -1231,6 +1232,7 @@ export function createChatWorkbench(container, ctx) {
         JSON.stringify({
           sidebarCollapsed: Boolean(state.sidebarCollapsed),
           sidebarWidth: clampSidebarWidth(state.sidebarWidth),
+          agentPanelOpen: Boolean(state.agentPanelOpen),
           mode: state.mode,
           dangerouslySkipPermissions: Boolean(state.dangerouslySkipPermissions),
           filterText: state.filterText,
@@ -1249,6 +1251,7 @@ export function createChatWorkbench(container, ctx) {
     sidebarWidth: Number.isFinite(Number(savedUiPrefs.sidebarWidth)) && Number(savedUiPrefs.sidebarWidth) >= MIN_SIDEBAR_WIDTH
       ? Math.round(Number(savedUiPrefs.sidebarWidth))
       : DEFAULT_SIDEBAR_WIDTH,
+    agentPanelOpen: Boolean(savedUiPrefs.agentPanelOpen),
     registry: { path: null, exists: false, updated_at: null, threads: [], available_harnesses: ["agy"], ra_enabled: false, error: null },
     adhocThreads: [],
     filterText: typeof savedUiPrefs.filterText === "string" ? savedUiPrefs.filterText : "",
@@ -1525,6 +1528,7 @@ export function createChatWorkbench(container, ctx) {
           const prevSpec = state.roomBundle.spec;
           state.roomBundle.room = ev.room || state.roomBundle.room;
           state.roomBundle.spec = ev.spec || state.roomBundle.spec;
+          renderAgentPanel();
           syncRoomLiveMembersFromRoom(ev.room);
           const idx = state.rooms.findIndex((r) => r.room_id === roomId);
           if (idx >= 0 && ev.room) {
@@ -3741,6 +3745,7 @@ export function createChatWorkbench(container, ctx) {
             </div>
           </div>
         </section>
+        <aside id="wb-agent-panel" class="wb-agent-panel ${state.agentPanelOpen ? "is-open" : ""}" aria-label="会话信息面板"></aside>
       </div>
     `;
 
@@ -5026,6 +5031,51 @@ export function createChatWorkbench(container, ctx) {
     renderHeader();
   }
 
+  function toggleAgentPanel() {
+    state.agentPanelOpen = !state.agentPanelOpen;
+    saveUiPrefs();
+    renderHeader();
+  }
+
+  const renderRoomAgentPanel = createRoomAgentPanel();
+
+  function renderAgentPanel() {
+    const panel = container.querySelector("#wb-agent-panel");
+    if (!panel) return;
+    panel.classList.toggle("is-open", Boolean(state.agentPanelOpen));
+    if (!state.agentPanelOpen) return;
+
+    const room = state.roomBundle?.room;
+    if (!room) {
+      delete panel.dataset.agentRoom;
+      delete panel.dataset.agentSignature;
+      const thread = currentThread();
+      panel.innerHTML = `<header class="wb-agent-panel-header"><div><strong>会话信息</strong><div class="muted">当前独立线程</div></div><button class="icon-btn" type="button" data-close-agent-panel aria-label="关闭">×</button></header><div class="wb-agent-panel-body"><div class="tool-card"><strong>${esc(thread?.name || state.selectedConvId || "新会话")}</strong><p class="muted">${esc(thread?.cwd || state.draftChatCwd || "尚未选择工作目录")}</p><div>Harness：${esc(activeHarness())}</div></div></div>`;
+      panel.querySelector("[data-close-agent-panel]").onclick = toggleAgentPanel;
+      return;
+    }
+
+    renderRoomAgentPanel(panel, {
+      room, spec: state.roomBundle.spec, harnesses: availableHarnesses(), onClose: toggleAgentPanel,
+      async onSave(payload) {
+        try {
+          const response = await apiFetch(`/api/rooms/${encodeURIComponent(room.room_id)}/agents`, { method: "PATCH", body: payload });
+          if (state.roomBundle?.room?.room_id === room.room_id) {
+            state.roomBundle.room = { ...state.roomBundle.room, ...response.room };
+            renderHeader();
+            renderComposerControls();
+          }
+          state.rooms = state.rooms.map((item) => item.room_id === room.room_id ? { ...item, ...response.room } : item);
+          ctx.toast(payload.role ? `已更新全部 ${payload.role === "lead" ? "Lead" : "Owner"} 线程` : `已更新 ${payload.member}`, "ok");
+          return true;
+        } catch (error) {
+          ctx.toast(error.message, "err");
+          return false;
+        }
+      },
+    });
+  }
+
   function stepSidebarSelection(delta) {
     const listBox = container.querySelector("#wb-thread-list");
     if (!listBox) return;
@@ -5065,8 +5115,11 @@ export function createChatWorkbench(container, ctx) {
   function renderHeader() {
     const hdr = container.querySelector("#chat-header");
     if (!hdr) return;
+    renderAgentPanel();
     container.querySelector(".chat-main")?.classList.toggle("is-room-view", Boolean(state.selectedRoomId && !state.draftChatMode));
+    const agentPanelButton = `<button id="wb-toggle-agent-panel" class="icon-btn ${state.agentPanelOpen ? "active" : ""}" type="button" title="${state.agentPanelOpen ? "关闭" : "打开"}会话信息面板" aria-label="切换会话信息面板">☷</button>`;
     const toggleBtnHtml = `
+      ${agentPanelButton}
       <button id="wb-toggle-sidebar" class="icon-btn" type="button" title="${state.sidebarCollapsed ? "展开侧边栏 (Ctrl+B)" : "收起侧边栏 (Ctrl+B)"}" aria-label="切换线程侧边栏">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg>
       </button>
@@ -5075,6 +5128,7 @@ export function createChatWorkbench(container, ctx) {
       hdr.querySelector("#wb-toggle-sidebar").onclick = () => {
         toggleSidebar();
       };
+      hdr.querySelector("#wb-toggle-agent-panel").onclick = toggleAgentPanel;
     };
 
     if (state.selectedRoomId && state.roomBundle?.room) {
@@ -5085,6 +5139,7 @@ export function createChatWorkbench(container, ctx) {
       if (hdr.__lastHtml === nextRoomHdrHtml) return;
       hdr.innerHTML = nextRoomHdrHtml;
       hdr.__lastHtml = nextRoomHdrHtml;
+      hdr.querySelector("#wb-toggle-agent-panel").onclick = toggleAgentPanel;
       bindRoomHeaderEvents(hdr, {
         onToggleSidebar: () => {
           toggleSidebar();

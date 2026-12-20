@@ -97,6 +97,22 @@ def _merge_harness_prefs(existing: Any, incoming: Any) -> dict[str, str]:
     return out
 
 
+def _clean_runtime_pref(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError("运行配置必须包含 harness 和 model。")
+    harness = str(value.get("harness") or "").strip().lower()
+    model = value.get("model")
+    if not harness or not isinstance(model, str):
+        raise ValueError("运行配置必须包含 harness 和模型 ID（默认模型传空字符串）。")
+    pref = {"harness": harness, "model": model.strip()}
+    if "effort" in value:
+        effort = value["effort"]
+        if not isinstance(effort, str):
+            raise ValueError("推理强度必须是字符串。")
+        pref["effort"] = effort.strip().lower()
+    return pref
+
+
 class TeamworkError(RuntimeError):
     """Domain error for War Room operations."""
 
@@ -816,6 +832,39 @@ class TeamworkCoordinator:
             self._trigger_ready_dag_tasks(room_id, trigger_sender="user")
         return saved
 
+    def update_room_agent_config(self, room_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        room = self.store.load_room(room_id)
+        if room.get("status") == "archived":
+            raise TeamworkConflictError("已归档作战群不可修改 Agent 配置")
+
+        role_defaults = dict(room.get("role_runtime") or {})
+        overrides = dict(room.get("member_runtime_overrides") or {})
+        role = str(payload.get("role") or "").strip().lower()
+        if role in {"lead", "owner"}:
+            pref = _clean_runtime_pref(payload.get("runtime"))
+            role_defaults[role] = pref
+            if role == "lead":
+                members = [room.get("lead"), *(room.get("co_leads") or [])]
+            else:
+                members = [name for name in (room.get("members") or []) if _member_role(room, str(name)) == "owner"]
+            for name in members:
+                overrides.pop(str(name), None)
+        elif payload.get("member"):
+            member = str(payload.get("member") or "").strip()
+            if member not in (room.get("members") or []):
+                raise ValueError(f"成员不属于该群：{member}")
+            overrides[member] = _clean_runtime_pref(payload.get("runtime"))
+        else:
+            raise ValueError("请指定 lead/owner 角色或群内成员。")
+
+        updated = self.store.save_room({
+            **room,
+            "role_runtime": role_defaults,
+            "member_runtime_overrides": overrides,
+        })
+        self._publish_state(room_id)
+        return updated
+
     def pause_room(self, room_id: str) -> dict[str, Any]:
         room = self.store.load_room(room_id)
         if room.get("status") == "archived":
@@ -1419,8 +1468,13 @@ class TeamworkCoordinator:
             room = self.store.load_room(room_id)
             spec = self.store.load_spec(room_id)
             role = _member_role(room, member)
+            role_key = "lead" if role in {"lead", "co_lead"} else "owner"
+            member_override = (room.get("member_runtime_overrides") or {}).get(member)
+            role_runtime = (room.get("role_runtime") or {}).get(role_key)
+            selected_runtime = member_override or role_runtime or {}
+            configured_harness = str(selected_runtime.get("harness") or "").strip() or None
             entry, eff_harness, _ = self.store.ensure_member_branch_ready(
-                room_id, member, harness_override=harness_override
+                room_id, member, harness_override=harness_override or configured_harness
             )
             entry, rollover_info = self.store.maybe_rollover_member_branch(
                 room_id, member, eff_harness
@@ -1480,10 +1534,12 @@ class TeamworkCoordinator:
             eff_mode = "plan" if read_only_clarify else (mode_override or self.config.agy_mode)
             room_models = room.get("model_by_harness") if isinstance(room.get("model_by_harness"), dict) else {}
             room_efforts = room.get("effort_by_harness") if isinstance(room.get("effort_by_harness"), dict) else {}
-            eff_model = str(room_models.get(eff_harness) or "").strip() or None
+            runtime_for_harness = selected_runtime if configured_harness == eff_harness else {}
+            eff_model = str(runtime_for_harness.get("model") or room_models.get(eff_harness) or "").strip() or None
             if eff_model is None and eff_harness == "agy":
                 eff_model = self.config.agy_model
-            eff_effort = str(room_efforts.get(eff_harness) or "").strip() or None
+            # Missing effort inherits from the room; an empty value uses the runner default.
+            eff_effort = str(runtime_for_harness.get("effort", room_efforts.get(eff_harness)) or "").strip() or None
             is_read_only = bool(read_only_task or read_only_clarify)
             sender_label = "用户" if sender == "user" else (sender or "系统")
             starting_status = f"分支已就绪，正在启动 {eff_harness} 进程（来自 {sender_label}）..."

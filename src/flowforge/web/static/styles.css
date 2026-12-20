@@ -836,6 +836,105 @@ html[data-theme="dark"] .brand-badge .brand-icon-dark {
   transition: grid-template-columns 0.18s ease;
 }
 
+.wb-agent-panel {
+  position: absolute;
+  z-index: 35;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(390px, 92vw);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow-md);
+  transform: translateX(102%);
+  visibility: hidden;
+  transition: transform 0.18s ease, visibility 0.18s ease;
+}
+
+.wb-agent-panel.is-open {
+  transform: translateX(0);
+  visibility: visible;
+}
+
+.wb-agent-panel-header,
+.wb-agent-group-title,
+.wb-agent-row-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.wb-agent-panel-header {
+  flex: 0 0 auto;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.wb-agent-panel-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.wb-agent-panel-tabs button {
+  padding: 7px 10px;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.wb-agent-panel-tabs button.is-active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.wb-agent-panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px;
+}
+
+.wb-agent-note { margin: 0 0 14px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+.wb-agent-group { padding: 13px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-subtle); }
+.wb-agent-group + .wb-agent-group { margin-top: 10px; }
+.wb-agent-group-title h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.wb-agent-group-title small,
+.wb-agent-group-title > span,
+.wb-agent-row-heading > span { color: var(--muted); font-size: 11px; font-weight: 400; white-space: nowrap; }
+.wb-agent-group-title small { margin-left: 4px; }
+.wb-agent-group-title > span { padding: 2px 7px; border: 1px solid var(--border); border-radius: 99px; }
+
+.wb-agent-runtime-form { display: grid; gap: 10px; margin-top: 10px; }
+.wb-agent-fields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 8px; }
+.wb-agent-fields label, .wb-agent-effort { color: var(--muted); font-size: 11px; }
+.wb-agent-fields .input { margin-top: 4px; min-width: 0; width: 100%; background-color: var(--surface); }
+.wb-agent-effort-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wb-agent-effort-heading strong { color: var(--accent); }
+.wb-agent-effort input { display: block; width: 100%; min-height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.wb-agent-effort input:disabled { cursor: default; }
+.wb-agent-effort-ticks { display: flex; justify-content: space-between; padding-inline: 2px; }
+.wb-agent-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; }
+.wb-agent-actions:not(:has(button), :has([role="status"]:not(:empty))) { display: none; }
+.wb-agent-actions .btn { min-height: 29px; }
+
+.wb-agent-threads { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 7px; }
+.wb-agent-threads summary { color: var(--muted); cursor: pointer; font-size: 12px; padding-block: 4px; }
+.wb-agent-threads summary:hover { color: var(--text); }
+.wb-agent-list { display: grid; gap: 8px; margin-top: 6px; }
+.wb-agent-row { padding: 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); }
+.wb-agent-row-heading { font-size: 12px; }
+.wb-agent-row-heading strong { overflow-wrap: anywhere; }
+
 .workbench-layout.is-resizing {
   transition: none;
   user-select: none;
@@ -2135,6 +2234,7 @@ html[data-glow-enabled="off"] .ag-composer-ring {
     transform: translateX(0);
     transition: transform 0.18s ease, opacity 0.18s ease;
   }
+  .wb-agent-panel { width: min(420px, 100vw); }
   .workbench-layout.sidebar-collapsed .thread-sidebar {
     transform: translateX(-100%);
     opacity: 0;
