@@ -143,6 +143,7 @@ export function createBuildView(container, ctx) {
               </div>
               <div class="row" style="gap:8px; align-items:center;">
                 ${sandboxBadgeHtml(proj.sandbox_tier)}
+                <button id="bd-main-thread" class="btn btn-sm" type="button">打开项目主线</button>
                 <button id="bd-open-term" class="btn btn-sm" type="button">打开终端</button>
                 <button id="bd-open-git" class="btn btn-sm btn-primary" type="button">打开 Git Graph</button>
               </div>
@@ -173,7 +174,7 @@ export function createBuildView(container, ctx) {
           <div class="build-card">
             <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:8px;">
               <h3 style="margin:0;">隔离 Worktree 并行分支（${activeWts.length} / ${proj.max_worktrees}）</h3>
-              <button id="bd-new-wt" class="btn btn-sm btn-primary" type="button">+ 新建 Worktree</button>
+              <button id="bd-new-wt" class="btn btn-sm btn-primary" type="button">+ 新建开发任务</button>
             </div>
             ${wts.length
               ? wts
@@ -186,6 +187,7 @@ export function createBuildView(container, ctx) {
                       <div class="muted mono" style="font-size:11px;">${esc(w.path)}</div>
                     </div>
                     <div class="row" style="gap:6px;">
+                      ${w.thread || (w.status === "active" && w.exists) ? `<button class="btn btn-xs bd-wt-thread" data-wt="${esc(w.id)}" type="button">打开任务对话</button>` : ""}
                       ${proj.git_workflow === "git-flow" && w.status === "active" ? (proj.verify_commands || []).map((cmd, index) => `
                         <label class="muted"><input type="checkbox" data-check="${index}" /> ${esc(cmd)}</label>`).join("") : ""}
                       ${w.status === "active"
@@ -272,18 +274,33 @@ export function createBuildView(container, ctx) {
         patchField({ verify_commands }).catch((err) => ctx.toast(err.message, "err"));
       });
 
-      container.querySelector("#bd-new-wt")?.addEventListener("click", async () => {
-        const task = window.prompt("输入新 Worktree 任务短名（如 feat-eval）：");
-        if (!task || !task.trim()) return;
+      const projectUrl = `/api/build/projects/${encodeURIComponent(proj.project_id)}`;
+      const openThread = (url) => async () => {
         try {
-          await apiFetch(`/api/build/projects/${encodeURIComponent(proj.project_id)}/worktrees`, {
+          const { thread } = await apiFetch(url, { method: "POST" });
+          await ctx.openConversationInChat(thread.conversation_id);
+        } catch (err) {
+          ctx.toast(err.message, "err");
+        }
+      };
+      container.querySelector("#bd-main-thread").onclick = openThread(`${projectUrl}/thread`);
+      container.querySelectorAll(".bd-wt-thread").forEach((btn) => {
+        btn.onclick = openThread(`${projectUrl}/worktrees/${encodeURIComponent(btn.dataset.wt)}/thread`);
+      });
+
+      container.querySelector("#bd-new-wt")?.addEventListener("click", async (ev) => {
+        const task = window.prompt("输入开发任务名称：");
+        if (!task || !task.trim()) return;
+        ev.currentTarget.disabled = true;
+        try {
+          const { thread } = await apiFetch(`${projectUrl}/worktrees`, {
             method: "POST",
             body: { task: task.trim() },
           });
-          ctx.toast(`已创建 Worktree: ${task.trim()}`, "ok");
-          await refresh();
+          await ctx.openConversationInChat(thread.conversation_id);
         } catch (err) {
           ctx.toast(err.message, "err");
+          await refresh();
         }
       });
 
@@ -304,6 +321,7 @@ export function createBuildView(container, ctx) {
             });
             if (res.push?.ok === false) ctx.toast("本地已合并；远端推送失败：" + res.push.error, "warn");
             else ctx.toast(res.ok ? `已通过验收并合并 (${res.merged_sha?.slice(0, 8)})` : "验收门禁未通过", res.ok ? "ok" : "warn");
+            if (res.thread_warning) ctx.toast(res.thread_warning, "warn");
             await refresh();
           } catch (err) {
             ctx.toast(err.message, "err");
@@ -363,6 +381,10 @@ export function createBuildView(container, ctx) {
 
   return {
     async init() {},
+    async selectProject(projectId) {
+      state.selectedId = projectId;
+      await refresh();
+    },
     async onActivate() {
       await refresh();
     },

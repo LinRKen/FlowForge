@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager
 
 from aiohttp import web
 
@@ -15,20 +16,17 @@ from flowforge.build.vault import (
     BuildProjectConfig,
     add_extra_writable_root,
     bootstrap_project_zero_token,
+    build_project_id,
     check_workspace_health,
     list_build_projects,
-    load_build_project,
     save_build_project,
     set_lock_level,
 )
 from flowforge.build.workflows import evaluate_push_policy, list_workflow_presets
 from flowforge.build.worktree import WorktreeManager
 from flowforge.config import REPOSITORY_ROOT, FlowForgeConfig
+from flowforge.web.build_threads import build_vault_root_for_config, ensure_build_thread, project_threads, record_merged_task
 from flowforge.web.terminal import handle_terminal_ws
-
-
-def build_vault_root_for_config(cfg: FlowForgeConfig) -> Path:
-    return (cfg.runs_dir.expanduser().resolve().parent / "build_vault").resolve()
 
 
 def register_build_routes(
@@ -37,6 +35,7 @@ def register_build_routes(
     *,
     read_json_body: Callable[[web.Request], Any],
     get_active_monitors: Callable[[], list[dict[str, Any]]] | None = None,
+    reserve_task: Callable[[dict[str, Any]], ContextManager[None]] | None = None,
 ) -> dict[str, Any]:
     runtime_root = cfg.runs_dir.expanduser().resolve().parent
     vault_root = build_vault_root_for_config(cfg)
@@ -45,6 +44,10 @@ def register_build_routes(
         state_dir=runtime_root / "worktrees_meta",
     )
     bg_mgr = BackgroundProcessManager(runtime_root / "bg_state")
+    worktree_lock = asyncio.Lock()
+    def reserve_task_thread(proj: BuildProjectConfig, wt_id: str) -> ContextManager[None]:
+        thread = project_threads(cfg, proj.project_id).get(wt_id)
+        return reserve_task(thread) if thread and reserve_task else nullcontext()
 
     def _find_project(project_id: str) -> BuildProjectConfig:
         for p in list_build_projects(vault_root):
@@ -70,10 +73,14 @@ def register_build_routes(
         name = str(body.get("name") or "").strip()
         if not name:
             raise ValueError("项目名称 name 不能为空。")
+        # Preserve the checkout that existing project conversations refer to.
+        requested_group = str(body.get("group") or "default").strip()
+        if any(p.project_id == build_project_id(name, requested_group) for p in list_build_projects(vault_root)):
+            raise ValueError("此 Build 项目已存在，请从项目列表打开。")
         res = bootstrap_project_zero_token(
             vault_root=vault_root,
             name=name,
-            group=str(body.get("group") or "default").strip(),
+            group=requested_group,
             local_repo=body.get("local_repo") or None,
             remote_host=body.get("remote_host") or None,
             remote_cwd=body.get("remote_cwd") or None,
@@ -83,21 +90,32 @@ def register_build_routes(
             sandbox_tier=str(body.get("sandbox_tier") or "workspace"),
             verify_commands=body.get("verify_commands") if isinstance(body.get("verify_commands"), list) else None,
         )
+        async with worktree_lock:
+            res["thread"] = ensure_build_thread(cfg, BuildProjectConfig.from_dict(res["project"]))
         return web.json_response(res, status=201)
+
+    async def handle_build_main_thread(request: web.Request) -> web.Response:
+        proj = _find_project(request.match_info["project_id"])
+        async with worktree_lock:
+            return web.json_response({"thread": ensure_build_thread(cfg, proj)})
 
     async def handle_build_project_detail(request: web.Request) -> web.Response:
         proj = _find_project(request.match_info["project_id"])
+        threads = project_threads(cfg, proj.project_id)
         return web.json_response(
             {
                 "project": proj.as_dict(),
                 "health": check_workspace_health(proj),
-                "worktrees": wt_mgr.list_worktrees(proj.project_id),
+                "thread": threads.get(None),
+                "worktrees": [{**wt, "thread": threads.get(wt["id"])} for wt in wt_mgr.list_worktrees(proj.project_id)],
             }
         )
 
     async def handle_build_project_patch(request: web.Request) -> web.Response:
         proj = _find_project(request.match_info["project_id"])
         body = await read_json_body(request)
+        if "local_repo" in body and body["local_repo"] != proj.local_repo and project_threads(cfg, proj.project_id):
+            raise ValueError("项目已有对话，不能更改绑定的本地仓库。请为另一个仓库创建项目。")
         merged = {**proj.as_dict()}
         for field_name in (
             "mode",
@@ -146,8 +164,6 @@ def register_build_routes(
         )
         return web.json_response(decision.as_dict())
 
-    worktree_lock = asyncio.Lock()
-
     async def handle_worktrees_list(request: web.Request) -> web.Response:
         proj = _find_project(request.match_info["project_id"])
         return web.json_response({"project_id": proj.project_id, "items": wt_mgr.list_worktrees(proj.project_id)})
@@ -159,14 +175,33 @@ def register_build_routes(
         if not task_slug:
             raise ValueError("task 不能为空。")
         async with worktree_lock:
+            main = ensure_build_thread(cfg, proj)
             rec = wt_mgr.create_worktree(
                 proj,
                 task_slug=task_slug,
                 base_ref=str(body.get("base_ref") or "HEAD"),
                 copy_dirty_draft=bool(body.get("copy_dirty_draft", False)),
-                parent_conv_id=body.get("parent_conv_id"),
+                parent_conv_id=main["name"],
             )
-        return web.json_response({"ok": True, "worktree": rec}, status=201)
+            try:
+                thread = ensure_build_thread(cfg, proj, worktree=rec, title=task_slug, harness=main["active_harness"])
+            except Exception:
+                wt_mgr.discard_worktree(proj, rec["id"])
+                raise
+        return web.json_response({"ok": True, "worktree": rec, "thread": thread}, status=201)
+
+    async def handle_worktree_thread(request: web.Request) -> web.Response:
+        proj = _find_project(request.match_info["project_id"])
+        wt_id = request.match_info["wt_id"]
+        async with worktree_lock:
+            threads = project_threads(cfg, proj.project_id)
+            if wt_id in threads:
+                return web.json_response({"thread": threads[wt_id]})
+            rec = next((w for w in wt_mgr.list_worktrees(proj.project_id) if w["id"] == wt_id), None)
+            if not rec or rec["status"] != "active" or not rec["exists"]:
+                raise FileNotFoundError("找不到可绑定的活跃任务。")
+            main = ensure_build_thread(cfg, proj)
+            return web.json_response({"thread": ensure_build_thread(cfg, proj, worktree=rec, harness=main["active_harness"])})
 
     async def handle_worktree_merge(request: web.Request) -> web.Response:
         proj = _find_project(request.match_info["project_id"])
@@ -175,15 +210,26 @@ def register_build_routes(
         monitors = get_active_monitors() if get_active_monitors else []
         checks = body.get("selected_checks")
         async with worktree_lock:
-            res = await asyncio.to_thread(
-                wt_mgr.merge_worktree, proj, wt_id,
-                run_verify=bool(body.get("run_verify", True)),
-                target_branch=body.get("target_branch"),
-                squash=bool(body.get("squash", False)),
-                selected_checks=checks if isinstance(checks, list) else None,
-                commit_message=body.get("commit_message"),
-                active_monitors=monitors,
-            )
+            with reserve_task_thread(proj, wt_id):
+                merge = asyncio.create_task(asyncio.to_thread(
+                    wt_mgr.merge_worktree, proj, wt_id,
+                    run_verify=bool(body.get("run_verify", True)),
+                    target_branch=body.get("target_branch"),
+                    squash=bool(body.get("squash", False)),
+                    selected_checks=checks if isinstance(checks, list) else None,
+                    commit_message=body.get("commit_message"),
+                    active_monitors=monitors,
+                ))
+                try:
+                    res = await asyncio.shield(merge)
+                except asyncio.CancelledError:
+                    await merge
+                    raise
+            if res.get("ok") and res["worktree"].get("status") == "merged":
+                try:
+                    record_merged_task(cfg, proj, res["worktree"])
+                except (RuntimeError, OSError) as exc:
+                    res["thread_warning"] = f"代码已合并，项目主线结果记录暂未写入：{exc}"
         return web.json_response(res, status=200 if res.get("ok") else 409)
 
     async def handle_worktree_discard(request: web.Request) -> web.Response:
@@ -191,7 +237,8 @@ def register_build_routes(
         wt_id = request.match_info["wt_id"]
         monitors = get_active_monitors() if get_active_monitors else []
         async with worktree_lock:
-            res = wt_mgr.discard_worktree(proj, wt_id, active_monitors=monitors)
+            with reserve_task_thread(proj, wt_id):
+                res = wt_mgr.discard_worktree(proj, wt_id, active_monitors=monitors)
         return web.json_response(res)
 
     async def handle_worktree_undo_merge(request: web.Request) -> web.Response:
@@ -283,11 +330,13 @@ def register_build_routes(
     app.router.add_get("/api/build/projects", handle_build_projects_list)
     app.router.add_post("/api/build/projects/bootstrap", handle_build_project_bootstrap)
     app.router.add_get("/api/build/projects/{project_id}", handle_build_project_detail)
+    app.router.add_post("/api/build/projects/{project_id}/thread", handle_build_main_thread)
     app.router.add_patch("/api/build/projects/{project_id}", handle_build_project_patch)
     app.router.add_post("/api/build/projects/{project_id}/writable-roots", handle_build_add_writable_root)
     app.router.add_post("/api/build/projects/{project_id}/locks", handle_build_locks_toggle)
     app.router.add_get("/api/build/projects/{project_id}/worktrees", handle_worktrees_list)
     app.router.add_post("/api/build/projects/{project_id}/worktrees", handle_worktrees_create)
+    app.router.add_post("/api/build/projects/{project_id}/worktrees/{wt_id}/thread", handle_worktree_thread)
     app.router.add_post("/api/build/projects/{project_id}/worktrees/{wt_id}/merge", handle_worktree_merge)
     app.router.add_post("/api/build/projects/{project_id}/worktrees/{wt_id}/discard", handle_worktree_discard)
     app.router.add_post("/api/build/projects/{project_id}/worktrees/undo-merge", handle_worktree_undo_merge)

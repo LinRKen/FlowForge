@@ -10,6 +10,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -133,6 +134,7 @@ class RunManager:
         self._conv_history: dict[str, deque[dict[str, Any]]] = {}
         self._conv_subscribers: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]]] = {}
         self._external_active_threads: dict[str, dict[str, Any]] = {}
+        self._closing_build_threads: set[str] = set()
         self._on_chat_idle_cb: Callable[[str], None] | None = None
 
     def set_on_chat_idle(self, cb: Callable[[str], None] | None) -> None:
@@ -152,7 +154,7 @@ class RunManager:
             return False
         tname = thread_entry.get("name")
         with self._lock:
-            if isinstance(tname, str) and tname and tname in self._external_active_threads:
+            if isinstance(tname, str) and (tname in self._external_active_threads or tname in self._closing_build_threads):
                 return True
             for slot in self._conv_active.values():
                 if isinstance(tname, str) and tname and slot.get("thread_name") == tname:
@@ -172,6 +174,30 @@ class RunManager:
             except ValueError:
                 continue
         return False
+
+    @contextmanager
+    def reserve_build_task(self, entry: dict[str, Any]):
+        name = entry["name"]
+        with self._lock:
+            if self.is_thread_active(entry):
+                raise RunConflictError("任务正在对话或验收，请等待完成后重试。")
+            if self.state_db.list_queue(entry["conversation_id"]):
+                raise RunConflictError("任务仍有排队消息，请等消息完成或清空队列后重试。")
+            self._closing_build_threads.add(name)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._closing_build_threads.discard(name)
+
+    def _build_turn_options(self, cfg, entry, harness):
+        from flowforge.web.build_threads import build_turn_options
+
+        if entry["name"] in self._closing_build_threads:
+            raise RunConflictError("正在验收此任务，请稍后再发送消息。")
+        if harness != entry["active_harness"]:
+            raise ExecutorError("请先在项目线程中切换执行引擎。")
+        return build_turn_options(cfg, entry, harness)
 
     def try_acquire_external_thread_slot(
         self,
@@ -194,7 +220,7 @@ class RunManager:
                 if slot.get("thread_name") == cleaned:
                     return False
             entry = resolve_any_thread_entry(self.config, cleaned)
-            if entry is not None and self.is_thread_active(entry):
+            if entry is not None and (entry.get("build") or self.is_thread_active(entry)):
                 return False
             self._external_active_threads[cleaned] = {
                 "kind": kind,
@@ -389,18 +415,14 @@ class RunManager:
     ) -> dict[str, Any]:
         cid = validate_conversation_id(conv_id)
         tname = str(thread_entry.get("name") or "") if isinstance(thread_entry, dict) else ""
-        item = self.state_db.enqueue_message(
-            cid,
-            prompt=prompt,
-            thread_name=tname,
-            cwd=str(Path(cwd).expanduser().resolve()),
-            harness=harness,
-            model=model,
-            effort=effort,
-            mode=mode,
-            images=images,
-            overrides=overrides,
-        )
+        with self._lock:
+            if thread_entry and thread_entry.get("build"):
+                options = self._build_turn_options(self.config, thread_entry, harness or thread_entry["active_harness"])
+                cwd = options["cwd"]
+            item = self.state_db.enqueue_message(
+                cid, prompt=prompt, thread_name=tname, cwd=str(Path(cwd).expanduser().resolve()),
+                harness=harness, model=model, effort=effort, mode=mode, images=images, overrides=overrides,
+            )
         self._publish_conv(cid, {"type": "queue_updated", "items": self.state_db.list_queue(cid)})
         return item
 
@@ -482,8 +504,6 @@ class RunManager:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ExecutorError("prompt 不能为空。")
         resolved_cwd = Path(cwd).expanduser().resolve()
-        if not resolved_cwd.is_dir():
-            raise ExecutorError(f"目标工作目录不存在：{resolved_cwd}")
 
         eff_harness = str(
             harness
@@ -494,7 +514,9 @@ class RunManager:
         is_chat = isinstance(thread_entry, dict) and (
             thread_entry.get("registry") == "chat" or thread_entry.get("thread_type") == "chat"
         )
-        chat_hcfg = ensure_chat_harness_config(eff_cfg) if is_chat else None
+        is_build = bool(thread_entry and thread_entry.get("registry") == "build")
+        uses_chat_ledger = is_chat or is_build
+        chat_hcfg = ensure_chat_harness_config(eff_cfg) if uses_chat_ledger else None
 
         stamp = datetime.now(eff_cfg.timezone).strftime("%Y%m%d-%H%M%S")
         started_at_iso = datetime.now(eff_cfg.timezone).isoformat(timespec="seconds")
@@ -568,7 +590,7 @@ class RunManager:
                     command_wrapper=command_wrapper,
                     state_db=self.state_db,
                     turn_meta={
-                        "scope": "chat" if is_chat else "ra",
+                        "scope": "build" if is_build else "chat" if is_chat else "ra",
                         "chat_id": thread_name or conv_id,
                         "conv_id": conv_id,
                         "thread_name": thread_name or None,
@@ -600,7 +622,7 @@ class RunManager:
                     pass
                 if thread_name and eff_harness == "agy" and res.conversation_id and res.conversation_id != conv_id:
                     try:
-                        if is_chat:
+                        if uses_chat_ledger:
                             bind_initial_agy_session(eff_cfg, thread_name, res.conversation_id)
                         else:
                             rebind_ra_agy_session(eff_cfg, thread_name, res.conversation_id)
@@ -611,9 +633,9 @@ class RunManager:
                 can_sync = bool(
                     thread_name
                     and res.outcome == "completed"
-                    and (not is_chat or (chat_hcfg is not None and (eff_harness != "agy" or final_conv_id != thread_name)))
+                    and (not uses_chat_ledger or (chat_hcfg is not None and (eff_harness != "agy" or final_conv_id != thread_name)))
                 )
-                if can_sync and is_ra_enabled(eff_cfg):
+                if can_sync and (is_build or is_ra_enabled(eff_cfg)):
                     try:
                         sync_info = ra_sync_thread(
                             eff_cfg,
@@ -676,12 +698,12 @@ class RunManager:
                     except Exception:
                         cp_summary = None
 
-                if is_chat and thread_name:
+                if uses_chat_ledger and thread_name:
                     try:
                         touch_chat_updated_at(eff_cfg, thread_name)
                     except Exception:
                         pass
-                if thread_entry and res.outcome == "completed":
+                if thread_entry and not uses_chat_ledger and res.outcome == "completed":
                     maybe_refresh_group_blackboard(eff_cfg, thread_entry)
 
                 self._publish_conv(
@@ -776,6 +798,15 @@ class RunManager:
                     self._maybe_dispatch_next_queued(conv_id, thread_name=thread_name, fallback_cwd=resolved_cwd)
 
         with self._lock:
+            if is_build:
+                options = self._build_turn_options(eff_cfg, thread_entry, eff_harness)
+                if resolved_cwd != options["cwd"]:
+                    raise ExecutorError("Build 对话必须使用绑定的工作目录。")
+                command_wrapper = options["command_wrapper"]
+                no_server = options["no_server"]
+                extra_instructions = options["extra_instructions"]
+            if not resolved_cwd.is_dir():
+                raise ExecutorError(f"目标工作目录不存在：{resolved_cwd}")
             if self.is_conversation_active(conv_id) or (thread_entry and self.is_thread_active(thread_entry)):
                 raise RunConflictError(f"会话 {conv_id} 正在执行中，请等待完成或先停止后再发送。")
             thread = threading.Thread(target=_worker, name=f"ffa-chat-{turn_id}", daemon=True)
