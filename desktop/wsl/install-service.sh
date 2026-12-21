@@ -42,6 +42,10 @@ repo, channel, state, port, destination = sys.argv[1:]
 root = Path(state)
 config = root / 'config.yaml'
 harness_config = root / 'harnesses.json'
+example_config = root / 'harnesses.example.json'
+# Match FlowForge's search order for existing instance configs.
+if not harness_config.exists() and example_config.is_file():
+    harness_config = example_config
 shared_profiles = {
     'agy': {
         'driver': 'agy',
@@ -70,33 +74,21 @@ try:
 except FileExistsError:
     pass
 
+# Existing configs keep their explicit paths, or discover harnesses.json
+# beside the default instance threads.json. Do not rewrite user YAML.
 try:
-    current = json.loads(config.read_text(encoding='utf-8'))
-    if not isinstance(current, dict):
-        raise ValueError('instance config must be a JSON/YAML object')
-    ra = current.setdefault('ra', {})
-    if not isinstance(ra, dict):
-        raise ValueError('instance config ra must be an object')
-    if not ra.get('harness_config'):
-        ra['harness_config'] = str(harness_config)
-        tmp = config.with_suffix('.tmp')
-        tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + chr(10), encoding='utf-8')
-        os.replace(tmp, config)
-except (OSError, ValueError, json.JSONDecodeError):
-    raise
-
-if not harness_config.is_file():
-    harness_config.write_text(
-        json.dumps({
+    with harness_config.open('x', encoding='utf-8') as stream:
+        json.dump({
             'workspace_root': str(root / 'workspaces'),
             'ledgers_dir': str(root / 'ledgers'),
             'threads_file': str(root / 'threads.json'),
             'default_harness': 'agy',
             'profiles': shared_profiles,
             'locks_dir': str(root / 'locks'),
-        }, ensure_ascii=False, indent=2) + chr(10),
-        encoding='utf-8',
-    )
+        }, stream, ensure_ascii=False, indent=2)
+        stream.write(chr(10))
+except FileExistsError:
+    pass
 
 def unit_value(value):
     if any(ord(c) < 32 for c in value):
