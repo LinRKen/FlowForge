@@ -41,15 +41,62 @@ from pathlib import Path
 repo, channel, state, port, destination = sys.argv[1:]
 root = Path(state)
 config = root / 'config.yaml'
+harness_config = root / 'harnesses.json'
+shared_profiles = {
+    'agy': {
+        'driver': 'agy',
+        'binary': 'agy',
+        'data_dir': '~/.gemini/antigravity-cli',
+        'sync_model': 'gemini-4-hydrogen-low',
+    },
+    'codex': {
+        'driver': 'codex',
+        'binary': 'codex',
+        'codex_home': '~/.codex',
+        'default_model': 'yundu/gpt-6.2-sol',
+    },
+    'claude': {'driver': 'claude_code', 'binary': 'claude', 'claude_home': '~/.claude'},
+    'kimi': {'driver': 'kimi', 'binary': 'kimi', 'kimi_home': '~/.kimi-code'},
+    'deepseek': {'driver': 'deepseek_dsh', 'binary': 'dsh', 'dsh_home': '~/.deepseek-harness'},
+}
 try:
     with config.open('x', encoding='utf-8') as stream:
         # JSON is valid YAML. Paths are per instance; CLI defaults are shared.
         json.dump({'paths': {'protocol_logs': str(root / 'logs'), 'runs': str(root / 'runs'),
                              'plans': str(root / 'plans'), 'threads_file': str(root / 'threads.json')},
-                   'web': {'host': '127.0.0.1', 'port': int(port)}}, stream, indent=2)
+                   'web': {'host': '127.0.0.1', 'port': int(port)},
+                   'ra': {'harness_config': str(harness_config)}}, stream, indent=2)
         stream.write(chr(10))
 except FileExistsError:
     pass
+
+try:
+    current = json.loads(config.read_text(encoding='utf-8'))
+    if not isinstance(current, dict):
+        raise ValueError('instance config must be a JSON/YAML object')
+    ra = current.setdefault('ra', {})
+    if not isinstance(ra, dict):
+        raise ValueError('instance config ra must be an object')
+    if not ra.get('harness_config'):
+        ra['harness_config'] = str(harness_config)
+        tmp = config.with_suffix('.tmp')
+        tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + chr(10), encoding='utf-8')
+        os.replace(tmp, config)
+except (OSError, ValueError, json.JSONDecodeError):
+    raise
+
+if not harness_config.is_file():
+    harness_config.write_text(
+        json.dumps({
+            'workspace_root': str(root / 'workspaces'),
+            'ledgers_dir': str(root / 'ledgers'),
+            'threads_file': str(root / 'threads.json'),
+            'default_harness': 'agy',
+            'profiles': shared_profiles,
+            'locks_dir': str(root / 'locks'),
+        }, ensure_ascii=False, indent=2) + chr(10),
+        encoding='utf-8',
+    )
 
 def unit_value(value):
     if any(ord(c) < 32 for c in value):
