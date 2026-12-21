@@ -148,6 +148,16 @@ def save_chat_meta_map(config: FlowForgeConfig, meta_map: dict[str, dict[str, An
         _atomic_write_json(meta_file, meta_map)
 
 
+def _update_chat_meta_record(config: FlowForgeConfig, name: str, **fields: Any) -> None:
+    path = _chats_meta_file(config)
+    with _CHAT_IO_LOCK:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if not isinstance(data, dict):
+            raise ValueError("会话元数据必须为对象。")
+        data[name] = {**data.get(name, {}), **fields}
+        _atomic_write_json(path, data)
+
+
 def _read_raw_chats_doc(config: FlowForgeConfig) -> dict[str, Any]:
     path = chats_registry_file(config)
     if not path.is_file():
@@ -173,6 +183,7 @@ def load_chats_registry(config: FlowForgeConfig) -> list[dict[str, Any]]:
     for item in reg["threads"]:
         cid = item["name"]
         m = meta_map.get(cid, {})
+        build = m.get("build")
         bindings = item.get("bindings") or {}
         active_h = str(item.get("active_harness") or "agy")
         session_pending = active_h == "agy" and not isinstance(bindings.get("agy"), dict)
@@ -180,8 +191,10 @@ def load_chats_registry(config: FlowForgeConfig) -> list[dict[str, Any]]:
         enriched.append(
             {
                 **item,
-                "registry": "chat",
-                "thread_type": "chat",
+                "registry": "build" if build else "chat",
+                "thread_type": ("build_task" if build.get("worktree_id") else "build_main") if build else "chat",
+                "group": build["project_name"] if build else None,
+                "build": build,
                 "title": str(m.get("title") or cid),
                 "pinned": bool(m.get("pinned", False)),
                 "archived": bool(m.get("archived", False)),
@@ -231,7 +244,7 @@ def load_all_threads(config: FlowForgeConfig) -> dict[str, Any]:
         "updated_at": ra_reg.get("updated_at"),
         "error": ra_reg.get("error"),
         "threads": [*chat_threads, *ra_threads],
-        "chat_count": len(chat_threads),
+        "chat_count": sum(t["registry"] == "chat" for t in chat_threads),
         "ra_count": len(ra_threads),
     }
 
@@ -270,6 +283,7 @@ def create_chat_thread(
     first_prompt: str | None = None,
     harness: str | None = None,
     cwd: str | None = None,
+    build: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a new isolated multi-harness General Chat thread."""
     now_dt = datetime.now(config.timezone)
@@ -294,7 +308,12 @@ def create_chat_thread(
     clean_title = str(title or "").strip() or derive_chat_title(first_prompt)
     ledger_path = (root / "ledgers" / f"{chat_id}.jsonl").resolve()
 
-    if eff_harness != "agy" and is_ra_enabled(config) and hcfg_path is not None:
+    # Write the classification before making the registry entry visible to other requests.
+    _update_chat_meta_record(
+        config, chat_id, title=clean_title, pinned=False, archived=False,
+        updated_at=now_iso, custom_cwd=custom_cwd, **({"build": build} if build else {}),
+    )
+    if eff_harness != "agy" and (is_ra_enabled(config) or build) and hcfg_path is not None:
         run_ra_thread_json(
             config,
             ["init", chat_id, "--thread-type", "chat", "--harness", eff_harness, "--cwd", str(cwd_path)],
@@ -321,16 +340,6 @@ def create_chat_thread(
                 }
             )
             _atomic_write_json(chats_registry_file(config), doc)
-
-    meta_map = load_chat_meta_map(config)
-    meta_map[chat_id] = {
-        "title": clean_title,
-        "pinned": False,
-        "archived": False,
-        "updated_at": now_iso,
-        "custom_cwd": custom_cwd,
-    }
-    save_chat_meta_map(config, meta_map)
 
     created = resolve_any_thread_entry(config, chat_id)
     assert created is not None
@@ -389,8 +398,7 @@ def update_chat_meta(
         raise FileNotFoundError(f"找不到普通对话：{chat_id}")
 
     key = entry["name"]
-    meta_map = load_chat_meta_map(config)
-    rec = dict(meta_map.get(key) or {})
+    rec = {}
     if title is not None:
         cleaned = str(title).strip()
         if not cleaned:
@@ -400,10 +408,7 @@ def update_chat_meta(
         rec["pinned"] = bool(pinned)
     if archived is not None:
         rec["archived"] = bool(archived)
-    if "updated_at" not in rec:
-        rec["updated_at"] = datetime.now(config.timezone).isoformat(timespec="seconds")
-    meta_map[key] = rec
-    save_chat_meta_map(config, meta_map)
+    _update_chat_meta_record(config, key, **rec)
 
     refreshed = resolve_any_thread_entry(config, key)
     assert refreshed is not None
@@ -412,11 +417,7 @@ def update_chat_meta(
 
 def touch_chat_updated_at(config: FlowForgeConfig, chat_id: str) -> None:
     """Bump `updated_at` timestamp for sorting recently active chats first."""
-    meta_map = load_chat_meta_map(config)
-    rec = dict(meta_map.get(chat_id) or {})
-    rec["updated_at"] = datetime.now(config.timezone).isoformat(timespec="seconds")
-    meta_map[chat_id] = rec
-    save_chat_meta_map(config, meta_map)
+    _update_chat_meta_record(config, chat_id, updated_at=datetime.now(config.timezone).isoformat(timespec="seconds"))
 
 
 def fork_chat_thread(
@@ -537,16 +538,10 @@ def fork_chat_thread(
     except Exception:
         pass
 
-    meta_map = load_chat_meta_map(config)
-    meta_map[new_chat_id] = {
-        "title": clean_title,
-        "pinned": False,
-        "archived": False,
-        "updated_at": now_iso,
-        "custom_cwd": custom_cwd,
-        "forked_from": {"chat_id": source["name"], "seq": int(up_to_seq)},
-    }
-    save_chat_meta_map(config, meta_map)
+    _update_chat_meta_record(
+        config, new_chat_id, title=clean_title, pinned=False, archived=False, updated_at=now_iso,
+        custom_cwd=custom_cwd, forked_from={"chat_id": source["name"], "seq": int(up_to_seq)},
+    )
 
     created = resolve_any_thread_entry(config, new_chat_id)
     assert created is not None

@@ -28,6 +28,12 @@ def _slugify(raw: str) -> str:
     return cleaned or "project"
 
 
+def build_project_id(name: str, group: str) -> str:
+    safe_group = _slugify(group or "default")
+    safe_name = _slugify(name)
+    return f"{safe_group}__{safe_name}" if safe_group != "default" else safe_name
+
+
 @dataclass
 class BuildProjectConfig:
     project_id: str
@@ -230,7 +236,7 @@ def bootstrap_project_zero_token(
     """B1 0-Token Bootstrap: deterministically scan local/remote metadata & scaffold Build Vault without any LLM call."""
     safe_group = _slugify(group or "default")
     safe_name = _slugify(name)
-    proj_id = f"{safe_group}__{safe_name}" if safe_group != "default" else safe_name
+    proj_id = build_project_id(name, group)
     vroot = Path(vault_root).expanduser().resolve()
     vdir = vroot / "projects" / safe_group / safe_name
     vdir.mkdir(parents=True, exist_ok=True)

@@ -36,6 +36,7 @@ STRICT_HIDDEN_PATHS: tuple[str, ...] = (
 class SandboxPolicy:
     tier: str = "workspace"  # "workspace" | "strict" | "host"
     cwd: Path = field(default_factory=Path.cwd)
+    writable_workspace: bool = True
     harness: str = "agy"
     vault_dir: Path | None = None
     worktree_git_common_dir: Path | None = None
@@ -111,6 +112,8 @@ def build_bwrap_argv(policy: SandboxPolicy, inner_cmd: list[str]) -> list[str]:
         args.append("--die-with-parent")
     if policy.unshare_pid and is_bwrap_available(check_pid_ns=True):
         args.append("--unshare-pid")
+    if not policy.writable_workspace:
+        args.extend(["--ro-bind", str(cwd), str(cwd)])
 
     # S3 strict tier: mask sensitive host credentials & Windows /mnt/c mount
     if tier == "strict":
@@ -120,8 +123,8 @@ def build_bwrap_argv(policy: SandboxPolicy, inner_cmd: list[str]) -> list[str]:
                 args.extend(["--tmpfs", str(hp)])
 
     # Collect writable bind mounts (cwd + worktree git common dir + vault + active harness state + extra roots)
-    rw_paths: list[Path] = [cwd]
-    git_common = policy.worktree_git_common_dir or detect_git_common_dir(cwd)
+    rw_paths: list[Path] = [cwd] if policy.writable_workspace else []
+    git_common = (policy.worktree_git_common_dir or detect_git_common_dir(cwd)) if policy.writable_workspace else None
     if git_common and git_common.exists():
         rw_paths.append(git_common)
     if policy.vault_dir and Path(policy.vault_dir).exists():

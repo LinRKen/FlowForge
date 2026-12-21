@@ -387,7 +387,7 @@ def run_harness_turn(
     prof = get_profile_cfg(config, harness)
     driver = str(prof.get("driver") or harness).strip().lower()
     is_chat = isinstance(thread_entry, dict) and (
-        thread_entry.get("registry") == "chat" or thread_entry.get("thread_type") == "chat"
+        thread_entry.get("registry") in {"chat", "build"} or thread_entry.get("thread_type") == "chat"
     )
     prefix_blocks: list[str] = []
     disable_agy_slash = False

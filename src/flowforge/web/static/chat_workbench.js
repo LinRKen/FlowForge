@@ -3446,6 +3446,7 @@ export function createChatWorkbench(container, ctx) {
     const convId = state.selectedConvId;
     const t = currentThread();
     if (!convId) return;
+    if (t?.build_status && t.build_status !== "active") return;
 
     let finalPrompt = raw;
     if (hasImages) {
@@ -4759,11 +4760,11 @@ export function createChatWorkbench(container, ctx) {
         });
         for (const [gName, items] of orderedGroups) {
           items.sort((a, b) => {
-            const al = a.thread_type === "lead" ? 0 : 1;
-            const bl = b.thread_type === "lead" ? 0 : 1;
+            const al = ["lead", "build_main"].includes(a.thread_type) ? 0 : 1;
+            const bl = ["lead", "build_main"].includes(b.thread_type) ? 0 : 1;
             return al - bl;
           });
-          const canBb = gName !== "管理专员" && gName !== "全局 Lead" && gName !== "未分组";
+          const canBb = items.some((item) => item.registry === "ra") && gName !== "管理专员" && gName !== "全局 Lead" && gName !== "未分组";
           html += `<div class="thread-group-label row" style="justify-content:space-between;">
             <span>${esc(gName)} · ${items.length}</span>
             ${canBb ? `<button class="chat-group-bb-btn" data-open-blackboard="${esc(gName)}" type="button" title="查看 ${esc(gName)} 项目群黑板">黑板</button>` : ""}
@@ -4807,7 +4808,7 @@ export function createChatWorkbench(container, ctx) {
       newRoomBtn.onclick = (e) => {
         e.stopPropagation();
         openCreateRoomModal({
-          threads: allThreads(),
+          threads: allThreads().filter((t) => t.registry !== "build"),
           getHarnessPrefs: currentHarnessPrefs,
           onCreated: async (room) => {
             await loadRooms();
@@ -5301,7 +5302,7 @@ export function createChatWorkbench(container, ctx) {
     const lazyNote = curH === "agy" && t.pending_delta_from_seq != null
       ? `<span class="badge badge-paused" title="切回 AGY 后的跨平台历史将在下轮发送时自动带入">待惰性同步</span>`
       : "";
-    const cwdChip = isChat && t.custom_cwd && t.cwd
+    const cwdChip = (isChat || t.registry === "build") && t.custom_cwd && t.cwd
       ? `<span class="badge badge-unknown mono" title="${esc(t.cwd)}" style="max-width:200px; overflow:hidden; text-overflow:ellipsis;">${esc(t.cwd)}</span>`
       : "";
 
@@ -5316,6 +5317,8 @@ export function createChatWorkbench(container, ctx) {
         ${rtPill}
       </div>
       <div class="row" style="gap:6px; flex-wrap:wrap;">
+        ${t.build ? '<button id="wb-open-build" class="btn btn-sm btn-ghost" type="button">打开 Build</button>' : ""}
+        ${t.build_status && t.build_status !== "active" ? '<span class="badge">任务已结束 · 历史只读</span>' : ""}
         ${isChat ? `
           <button id="wb-chat-pin" class="btn btn-sm btn-ghost" type="button">${t.pinned ? "取消置顶" : "置顶"}</button>
           <button id="wb-chat-rename" class="btn btn-sm btn-ghost" type="button">重命名</button>
@@ -5340,6 +5343,7 @@ export function createChatWorkbench(container, ctx) {
     hdr.__lastHtml = nextThreadHdrHtml;
 
     bindToggleSidebar();
+    hdr.querySelector("#wb-open-build")?.addEventListener("click", () => ctx.openBuildProject(t.build.project_id).catch((e) => ctx.toast(e.message, "err")));
     hdr.querySelector("#wb-chat-pin")?.addEventListener("click", () => togglePinChat(currentThread() || t).catch((e) => ctx.toast(e.message, "err")));
     hdr.querySelector("#wb-chat-rename")?.addEventListener("click", () => renameChat(currentThread() || t).catch((e) => ctx.toast(e.message, "err")));
     hdr.querySelector("#wb-chat-archive")?.addEventListener("click", () => toggleArchiveChat(currentThread() || t).catch((e) => ctx.toast(e.message, "err")));
@@ -6180,12 +6184,12 @@ export function createChatWorkbench(container, ctx) {
       return;
     }
 
-    if (ta) {
-      ta.disabled = !state.selectedConvId && !state.draftChatMode;
-      ta.placeholder = "向项目线程提问，空框按 ↑/↓ 切换历史，粘贴截图或输入 / 触发命令（Enter 发送，Shift+Enter 换行）";
-    }
-
     const t = currentThread();
+    const closedBuildTask = Boolean(t?.build_status && t.build_status !== "active");
+    if (ta) {
+      ta.disabled = closedBuildTask || (!state.selectedConvId && !state.draftChatMode);
+      ta.placeholder = closedBuildTask ? "此任务已结束，可从项目主线继续" : "向项目线程提问，空框按 ↑/↓ 切换历史，粘贴截图或输入 / 触发命令（Enter 发送，Shift+Enter 换行）";
+    }
     const curH = activeHarness();
     const curHMeta = getHarnessMeta(curH);
     const raReady = Boolean(state.draftChatMode || (state.registry.ra_enabled && t && t.registered));
@@ -6441,7 +6445,7 @@ export function createChatWorkbench(container, ctx) {
         </label>
         <button id="wb-help-btn" class="btn btn-sm btn-ghost" type="button" title="查看命令与技能">/help</button>
         ${isBusy ? `<button id="wb-stop-btn" class="ag-stop-btn" type="button" title="发送 SIGINT 中断当前执行（4.5s 未退自动升级 SIGTERM/SIGKILL）"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>停止</button>` : ""}
-        <button id="wb-send-btn" class="ag-send-btn" type="button" title="${isBusy ? "加入待发送队列 (Enter)" : "发送消息 (Enter)"}" aria-label="${isBusy ? "加入待发送队列" : "发送消息"}" ${(!state.selectedConvId && !state.draftChatMode) || state.uploadingImages || state.switching ? "disabled" : ""}>
+        <button id="wb-send-btn" class="ag-send-btn" type="button" title="${isBusy ? "加入待发送队列 (Enter)" : "发送消息 (Enter)"}" aria-label="${isBusy ? "加入待发送队列" : "发送消息"}" ${closedBuildTask || (!state.selectedConvId && !state.draftChatMode) || state.uploadingImages || state.switching ? "disabled" : ""}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
         </button>
       </div>
@@ -6754,6 +6758,7 @@ export function createChatWorkbench(container, ctx) {
       stopElapsedTimer();
     },
     selectConversation,
+    refreshThreads: loadThreads,
     selectRoom,
   };
 }

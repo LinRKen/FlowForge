@@ -39,7 +39,7 @@ def run_agy_turn(
     if isinstance(thread_entry, dict):
         bindings = thread_entry.get("bindings") or {}
         agy_b = bindings.get("agy") if isinstance(bindings, dict) else None
-        is_chat = thread_entry.get("registry") == "chat" or thread_entry.get("thread_type") in ("chat", "room_branch")
+        is_chat = thread_entry.get("registry") in {"chat", "build"} or thread_entry.get("thread_type") in ("chat", "room_branch")
         pending_seq = agy_b.get("pending_delta_from_seq") if isinstance(agy_b, dict) else None
         ledger_file = thread_entry.get("ledger_file")
         if force_ledger_replay:

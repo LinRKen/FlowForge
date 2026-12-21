@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import queue
@@ -61,6 +62,8 @@ from flowforge.teamwork import (
     refresh_group_blackboard,
 )
 from flowforge.web.manager import RunManager
+from flowforge.build.vault import list_build_projects
+from flowforge.web.build_threads import build_vault_root_for_config, ensure_build_thread, worktree_records
 from flowforge.web.chats import (
     chats_root_for_config,
     create_chat_thread,
@@ -325,6 +328,11 @@ def create_app(
         return target
 
     async def _on_startup(application: web.Application) -> None:
+        for project in list_build_projects(build_vault_root_for_config(cfg)):
+            try:
+                ensure_build_thread(cfg, project)
+            except (ValueError, OSError) as exc:
+                logging.getLogger(__name__).warning("Cannot open Build thread for %s: %s", project.project_id, exc)
         await application[MONITORS_KEY].start()
 
     async def _on_shutdown(application: web.Application) -> None:
@@ -661,12 +669,19 @@ def create_app(
     # --- Chat Workbench & Threads API ---
     async def handle_threads_list(_request: web.Request) -> web.Response:
         reg = load_all_threads(cfg)
+        worktrees = worktree_records(cfg)
         active_map = run_manager.list_active_conversations()
         enriched = []
         for item in reg["threads"]:
             cid = item["conversation_id"]
             rt = active_map.get(cid, {"active": False, "conversation_id": cid})
-            enriched.append({**item, "runtime": rt})
+            build = item.get("build")
+            wt_id = build.get("worktree_id") if build else None
+            wt = worktrees.get(wt_id) if wt_id else None
+            status = (wt or {}).get("status", "unavailable") if wt_id else None
+            if wt and status == "active" and not Path(wt["path"]).is_dir():
+                status = "unavailable"
+            enriched.append({**item, "runtime": rt, **({"build_status": status} if wt_id else {})})
         return web.json_response(
             {
                 "path": reg["path"],
@@ -981,7 +996,7 @@ def create_app(
         if not isinstance(target, str) or not target.strip():
             raise ValueError("target 不能为空。")
         eager = bool(body.get("eager", False))
-        hcfg_override = ensure_chat_harness_config(cfg) if entry.get("registry") == "chat" else None
+        hcfg_override = ensure_chat_harness_config(cfg) if entry.get("registry") in {"chat", "build"} else None
 
         loop = asyncio.get_running_loop()
         sw_res = await loop.run_in_executor(
@@ -1013,7 +1028,7 @@ def create_app(
             raise ValueError("未启用 Ra 多 Harness 配置。")
         body = await _read_json_body(request) if request.can_read_body else {}
         from_h = body.get("from") if isinstance(body, dict) and isinstance(body.get("from"), str) else None
-        hcfg_override = ensure_chat_harness_config(cfg) if entry.get("registry") == "chat" else None
+        hcfg_override = ensure_chat_harness_config(cfg) if entry.get("registry") in {"chat", "build"} else None
         loop = asyncio.get_running_loop()
         sync_res = await loop.run_in_executor(
             None,
@@ -1034,10 +1049,11 @@ def create_app(
         tdir = traces_dir_for_config(cfg)
         if entry is not None:
             is_chat = entry.get("registry") == "chat"
+            is_build = entry.get("registry") == "build"
             ledger_raw = entry.get("ledger_file")
-            hcfg_override = ensure_chat_harness_config(cfg) if is_chat else None
+            hcfg_override = ensure_chat_harness_config(cfg) if is_chat or is_build else None
             if (
-                is_ra_enabled(cfg)
+                (is_ra_enabled(cfg) or is_build)
                 and not entry.get("session_pending")
                 and not runtime.get("active")
                 and not run_manager.is_thread_active(entry)
@@ -1093,7 +1109,7 @@ def create_app(
                         "error": None,
                     }
                 )
-            if is_chat:
+            if is_chat or is_build:
                 return web.json_response(
                     {
                         "conversation_id": conv_id,
@@ -1185,7 +1201,7 @@ def create_app(
         conv_id = validate_conversation_id(request.match_info["conv_id"])
         entry = resolve_any_thread_entry(cfg, conv_id)
         req_h = request.query.get("harness")
-        hcfg_override = ensure_chat_harness_config(cfg) if entry and entry.get("registry") == "chat" else None
+        hcfg_override = ensure_chat_harness_config(cfg) if entry and entry.get("registry") in {"chat", "build"} else None
         loop = asyncio.get_running_loop()
         info = await loop.run_in_executor(
             None,
@@ -1848,6 +1864,7 @@ def create_app(
         cfg,
         read_json_body=_read_json_body,
         get_active_monitors=lambda: monitor_engine.list_monitors(),
+        reserve_task=run_manager.reserve_build_task,
     )
 
     return app

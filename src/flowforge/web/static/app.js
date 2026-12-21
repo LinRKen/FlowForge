@@ -1,6 +1,6 @@
 import { apiFetch, esc } from "./api.js?v=78";
-import { createChatWorkbench } from "./chat_workbench.js?v=78";
-import { createBuildView } from "./wb_build.js?v=78";
+import { createChatWorkbench } from "./chat_workbench.js?v=79";
+import { createBuildView } from "./wb_build.js?v=79";
 import { createGitGraphView } from "./wb_git_graph.js?v=78";
 import { createTerminalDrawer } from "./wb_terminal.js?v=78";
 
@@ -701,7 +701,12 @@ async function bootstrap() {
   ctx.openTerminalDrawer = (opts) => terminalDrawer.openWith(opts);
   ctx.openConversationInChat = async (convId) => {
     switchView("chat");
+    await chat.refreshThreads();
     await chat.selectConversation(convId);
+  };
+  ctx.openBuildProject = (projectId) => {
+    switchView("build");
+    return buildView.selectProject(projectId);
   };
 
   document.getElementById("tab-chat").onclick = () => switchView("chat");
